@@ -518,6 +518,40 @@ def looks_like_front_matter(content: str) -> bool:
     return not any(len(line.split()) > 12 or line.count('.') >= 2 for line in body_lines)
 
 
+# Fix round 5 follow-up, item 3: a "Unit 2" / "Chapter 3" / "Module I"
+# heading marks the start of a new syllabus unit within ONE uploaded
+# document -- jobs.py forward-fills this label onto every later chunk
+# until the next such heading, so an either/or pair can be required to
+# draw its two options from the SAME document but DIFFERENT units (a
+# student can't skip a whole unit just by always picking whichever
+# option matches the one they prepared). Matches "Unit"/"Chapter"/
+# "Module" followed by a number (digits or roman numerals) as the first
+# line's own heading -- deliberately narrow, so an ordinary sentence that
+# merely contains one of these words elsewhere is never mistaken for a
+# unit boundary.
+_UNIT_HEADING_PATTERN = re.compile(
+    r'^(unit|chapter|module)\s+([ivxlcdm]+|\d+)\b', re.IGNORECASE
+)
+
+
+def detect_unit_label(content: str) -> str:
+    """
+    Returns a normalized unit label ("unit 2", "chapter 3", ...) if this
+    chunk's first line is itself a Unit/Chapter/Module heading, or None
+    if it isn't one (most chunks -- the label then carries forward from
+    whichever earlier chunk last set it; see jobs.py's _chunk_embed_and_
+    save).
+    """
+    if not content or not content.strip():
+        return None
+    first_line = content.strip().split("\n", 1)[0]
+    first_line = re.sub(r'^#+\s*', '', first_line).strip()
+    match = _UNIT_HEADING_PATTERN.match(first_line)
+    if not match:
+        return None
+    return f"{match.group(1).lower()} {match.group(2).lower()}"
+
+
 def chunk_parsed_document(pages_data: list, chunk_size=150, overlap=30) -> list:
     """
     Splits page content semantically. Groups consecutive lines/sentences

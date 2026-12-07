@@ -1291,14 +1291,18 @@ def _filter_grounded(questions: list, slot_windows: list, drop_log: list = None)
     return kept
 
 
-# Fix round 5, item 1 (PART A): a dedicated verification pass over the
-# whole batch's answers/marking schemes against their own sources --
-# wrong device-inheritance-hierarchy/virtual-inheritance-placement/PCB-vs-
-# "Process Control Board" style errors slip past generation itself, since
-# the model that wrote the question and the model checking it are the
-# same call otherwise. ONE batched call per caller (never one per
-# question) covers every question it's given.
-ANSWER_KEY_CHECK_SCHEMA = {
+# Fix round 5 follow-up, item 1: the Bloom-level classifier check and the
+# answer-key/quality check used to be two separate AI calls per pass (a
+# mid_sem_50 paper, 14 questions, made ~18 classifier calls plus ~9
+# answer-key calls on top of ~18 question-writing calls -- 45 total).
+# Asking Gemini to do BOTH jobs in the SAME response, on the SAME
+# question list, cuts that to one combined call per pass -- see
+# _check_quality_and_bloom_levels, the merged replacement for the old,
+# separate _check_and_fix_bloom_levels/_check_answer_keys pair (paper
+# generation only; the plain Quiz Builder still uses the classifier-only
+# check alone, unchanged, since it never had an answer-key check to begin
+# with).
+QUALITY_CHECK_SCHEMA = {
     "type": "object",
     "properties": {
         "items": {
@@ -1307,6 +1311,8 @@ ANSWER_KEY_CHECK_SCHEMA = {
                 "type": "object",
                 "properties": {
                     "id": {"type": "integer"},
+                    "level": {"type": "string", "enum": bloom.level_keys()},
+                    "reused_example": {"type": "boolean"},
                     "verdict": {
                         "type": "string",
                         "enum": ["ok", "wrong_answer", "circular", "unsupported", "mismatched"]
@@ -1325,7 +1331,7 @@ ANSWER_KEY_CHECK_SCHEMA = {
                         }
                     }
                 },
-                "required": ["id", "verdict", "reason"]
+                "required": ["id", "level", "reused_example", "verdict", "reason"]
             }
         }
     },
@@ -1333,9 +1339,9 @@ ANSWER_KEY_CHECK_SCHEMA = {
 }
 
 ANSWER_KEY_CHECK_INSTRUCTIONS = (
-    "For each numbered question below, check its answer/marking scheme "
-    "against the numbered source it names, and check the question's own "
-    "quality. Report exactly one verdict per question:\n"
+    "CHECK 2 -- answer key and quality: also check its answer/marking "
+    "scheme against the numbered source it names, and check the "
+    "question's own quality. Report exactly one verdict per question:\n"
     "- \"ok\": the answer and marking scheme are correct, complete, and "
     "technically accurate against that source (exact terms, correct code/"
     "syntax, matches the source's own examples); the question is not "
@@ -1355,7 +1361,7 @@ ANSWER_KEY_CHECK_INSTRUCTIONS = (
 )
 
 
-def _build_answer_key_check_prompt(questions: list, top_pages) -> str:
+def _build_quality_check_prompt(questions: list, top_pages) -> str:
     numbered_sources = "\n\n".join(
         f"[{idx}] {page.content}" for idx, (_, page) in enumerate(top_pages, start=1)
     )
@@ -1372,67 +1378,180 @@ def _build_answer_key_check_prompt(questions: list, top_pages) -> str:
             lines.append(f"Marking scheme: {scheme_text}")
         entries.append("\n".join(lines))
     return (
-        f"{ANSWER_KEY_CHECK_INSTRUCTIONS}\n\nSources:\n{numbered_sources}\n\n"
+        "For each numbered question below, do TWO independent checks.\n\n"
+        "CHECK 1 -- Bloom's taxonomy level: classify what the question "
+        "actually asks the student to do into exactly one of these six "
+        f"levels, based only on the question's own text (never the level "
+        f"it was supposedly written for):\n{_bloom_level_descriptions_block()}\n\n"
+        f"{REUSED_EXAMPLE_RULE}\n\n{CHECKER_DIRECT_ANSWER_RULE}\n\n"
+        f"{ANSWER_KEY_CHECK_INSTRUCTIONS}\n\n"
+        f"Sources:\n{numbered_sources}\n\n"
         "Questions:\n\n" + "\n\n".join(entries)
     )
 
 
-def _check_answer_keys(questions: list, top_pages, drop_log: list = None) -> list:
+def _run_quality_check(questions: list, top_pages):
     """
-    ONE batched AI call verifies every question in `questions` against
-    `top_pages` (the same numbered sources they were generated/grounded
-    from). A "wrong_answer" verdict is fixed in place (correctAnswer, and
-    marking_scheme only if its marks still sum to the question's own
-    `marks`); "circular"/"unsupported"/"mismatched" drops the question
-    (logged to drop_log) so the caller's existing top-up mechanism refills
-    it, same as every other drop reason in this pipeline. Never raises --
-    a busy or malformed checker response just leaves every question
-    exactly as generated, unchecked.
+    ONE batched call -- see QUALITY_CHECK_SCHEMA. Returns {position
+    (1-based): entry} on a well-shaped response, or None if the response
+    wasn't shaped as expected. Propagates llm.LLMUnavailableError;
+    callers decide how to handle it (same contract the old classifier/
+    answer-key checks had separately).
+    """
+    result = llm.generate_json(_build_quality_check_prompt(questions, top_pages), schema=QUALITY_CHECK_SCHEMA)
+    if not isinstance(result, dict):
+        return None
+    raw_items = result.get("items")
+    if not isinstance(raw_items, list):
+        return None
+    return {
+        entry["id"]: entry for entry in raw_items
+        if isinstance(entry, dict) and isinstance(entry.get("id"), int)
+    }
+
+
+def _apply_answer_key_fix(q: dict, entry: dict) -> None:
+    corrected_answer = entry.get("corrected_answer")
+    if isinstance(corrected_answer, str) and corrected_answer.strip():
+        q["correctAnswer"] = corrected_answer
+    corrected_scheme = entry.get("corrected_marking_scheme")
+    if isinstance(corrected_scheme, list) and corrected_scheme:
+        cleaned = [
+            {"point": p.get("point", ""), "marks": p.get("marks", 0)}
+            for p in corrected_scheme if isinstance(p, dict)
+        ]
+        if cleaned and (q.get("marks") is None or sum(p["marks"] for p in cleaned) == q["marks"]):
+            q["marking_scheme"] = cleaned
+
+
+def _apply_quality_verdict(q: dict, entry: dict, drop_log: list = None) -> tuple:
+    """
+    Applies ONE _run_quality_check result entry to `q` in place -- the
+    answer-key verdict (fixing a wrong answer, or logging why a circular/
+    unsupported/mismatched question should be dropped) and, for anything
+    not dropped, the Bloom-level fields (bloom_check/detected_level/
+    reused_example). Returns (keep, mismatched): `keep` is False if `q`
+    should be dropped (the caller excludes it, same as the old
+    _check_answer_keys did); `mismatched` is True if the detected level
+    disagrees with the intended one, or a flagged reused_example applies
+    (the caller's regenerate-once logic, same as the old
+    _check_and_fix_bloom_levels).
+    """
+    verdict = entry.get("verdict") if entry else None
+    if verdict == "wrong_answer":
+        _apply_answer_key_fix(q, entry)
+    elif verdict in ("circular", "unsupported", "mismatched"):
+        if drop_log is not None:
+            drop_log.append(f"answer-key check ({verdict}): {entry.get('reason') or verdict}")
+        return False, False
+
+    detected = entry.get("level") if entry else None
+    if not (detected and bloom.is_valid_level(detected)):
+        detected = None
+    reused = bool(entry.get("reused_example")) if entry else False
+    q["reused_example"] = reused and q["bloom_level"] in APPLY_OR_ANALYZE_LEVELS
+
+    if detected is None:
+        q["bloom_check"] = "unchecked"
+        q["detected_level"] = None
+    elif detected == q["bloom_level"]:
+        q["bloom_check"] = "verified"
+        q["detected_level"] = None
+    else:
+        q["bloom_check"] = "flagged"
+        q["detected_level"] = detected
+
+    mismatched = (detected is not None and detected != q["bloom_level"]) or q["reused_example"]
+    return True, mismatched
+
+
+def _check_quality_and_bloom_levels(
+    questions: list, topic: str, top_pages, drop_log: list = None, recent_questions: list = None,
+    marks_by_level: dict = None, paper_kind: str = "written"
+) -> list:
+    """
+    Paper-generation's merged replacement for the old _check_and_fix_
+    bloom_levels + _check_answer_keys pair (Fix round 5 follow-up, item
+    1): ONE call checks both the Bloom level and the answer key/quality
+    of every question in `questions`, drops whatever the answer-key half
+    says to drop, and regenerates-once-then-flags whatever the Bloom-
+    level half disagrees with (recheck included) -- exactly the same
+    behaviour as before, just issued as one call per pass instead of two.
+    Never raises -- a busy/malformed response just leaves every question
+    unchecked/unverified rather than failing the batch.
     """
     if not questions:
         return questions
 
     try:
-        result = llm.generate_json(
-            _build_answer_key_check_prompt(questions, top_pages), schema=ANSWER_KEY_CHECK_SCHEMA
-        )
+        checked = _run_quality_check(questions, top_pages)
     except llm.LLMUnavailableError:
-        return questions
+        checked = None
 
-    if not isinstance(result, dict):
+    if checked is None:
+        for q in questions:
+            q["bloom_check"] = "unchecked"
+            q["detected_level"] = None
+            q["reused_example"] = False
         return questions
-    raw_items = result.get("items")
-    if not isinstance(raw_items, list):
-        return questions
-
-    by_position = {
-        entry["id"]: entry for entry in raw_items
-        if isinstance(entry, dict) and isinstance(entry.get("id"), int)
-    }
 
     kept = []
-    for i, q in enumerate(questions, start=1):
-        entry = by_position.get(i)
-        verdict = entry.get("verdict") if entry else None
+    mismatched_indices = []
+    for position, q in enumerate(questions, start=1):
+        keep, mismatched = _apply_quality_verdict(q, checked.get(position), drop_log)
+        if not keep:
+            continue
+        kept.append(q)
+        if mismatched:
+            mismatched_indices.append(len(kept) - 1)
 
-        if verdict == "wrong_answer":
-            corrected_answer = entry.get("corrected_answer")
-            if isinstance(corrected_answer, str) and corrected_answer.strip():
-                q["correctAnswer"] = corrected_answer
-            corrected_scheme = entry.get("corrected_marking_scheme")
-            if isinstance(corrected_scheme, list) and corrected_scheme:
-                cleaned = [
-                    {"point": p.get("point", ""), "marks": p.get("marks", 0)}
-                    for p in corrected_scheme if isinstance(p, dict)
-                ]
-                if cleaned and (q.get("marks") is None or sum(p["marks"] for p in cleaned) == q["marks"]):
-                    q["marking_scheme"] = cleaned
-            kept.append(q)
-        elif verdict in ("circular", "unsupported", "mismatched"):
-            if drop_log is not None:
-                drop_log.append(f"answer-key check ({verdict}): {entry.get('reason') or verdict}")
-        else:
-            kept.append(q)
+    if not mismatched_indices:
+        return kept
+
+    regen_counts = {}
+    for i in mismatched_indices:
+        level = kept[i]["bloom_level"]
+        regen_counts[level] = regen_counts.get(level, 0) + 1
+
+    try:
+        regenerated = _generate_and_validate_questions(
+            topic, top_pages, regen_counts, drop_log, recent_questions, marks_by_level, paper_kind
+        )
+    except llm.LLMUnavailableError:
+        regenerated = []
+
+    pool_by_level = {}
+    for q in regenerated:
+        pool_by_level.setdefault(q["bloom_level"], []).append(q)
+
+    replaced_indices = []
+    for i in mismatched_indices:
+        pool = pool_by_level.get(kept[i]["bloom_level"]) or []
+        if pool:
+            replacement = pool.pop(0)
+            replacement["id"] = kept[i]["id"]
+            kept[i] = replacement
+            replaced_indices.append(i)
+        # else: no usable replacement came back -- keep the original, already flagged.
+
+    if not replaced_indices:
+        return kept
+
+    try:
+        recheck = _run_quality_check([kept[i] for i in replaced_indices], top_pages)
+    except llm.LLMUnavailableError:
+        recheck = None
+
+    drop_set = set()
+    for position, i in enumerate(replaced_indices, start=1):
+        entry = recheck.get(position) if recheck else None
+        keep, _ = _apply_quality_verdict(kept[i], entry, drop_log)
+        if not keep:
+            drop_set.add(i)
+
+    if drop_set:
+        kept = [q for i, q in enumerate(kept) if i not in drop_set]
+
     return kept
 
 
@@ -3222,9 +3341,19 @@ def _top_up_missing_levels(
     except llm.LLMUnavailableError:
         topped_up = []
 
-    topped_up = _check_and_fix_bloom_levels(
-        topped_up, topic, top_pages, drop_log, recent_questions, marks_by_level, paper_kind
-    )
+    # Fix round 5 follow-up, item 1: a paper top-up (marks_by_level given)
+    # uses the merged quality+level check, so its own freshly regenerated
+    # candidates get an answer-key check too -- the plain Quiz Builder's
+    # top-up (marks_by_level is None there) keeps the classifier-only
+    # check, since it never had an answer-key check to merge with.
+    if marks_by_level:
+        topped_up = _check_quality_and_bloom_levels(
+            topped_up, topic, top_pages, drop_log, recent_questions, marks_by_level, paper_kind
+        )
+    else:
+        topped_up = _check_and_fix_bloom_levels(
+            topped_up, topic, top_pages, drop_log, recent_questions, marks_by_level, paper_kind
+        )
 
     next_id = max((q["id"] for q in questions), default=0) + 1
     for q in topped_up:
@@ -4160,6 +4289,20 @@ def _assign_source_windows(db: Session, book_id: int, num_slots: int, window_siz
     return windows
 
 
+def _unit_label_for_window(window) -> str:
+    """
+    The syllabus unit (document_parsers.detect_unit_label) most of this
+    window's pages share, or None if none of them have one -- a document
+    with no detected "Unit N"/"Chapter N"/"Module N" headings just
+    returns None for every one of its windows (Fix round 5 follow-up,
+    item 3).
+    """
+    labels = [p.unit_label for p in window.pages if p.unit_label]
+    if not labels:
+        return None
+    return Counter(labels).most_common(1)[0][0]
+
+
 def _pattern_to_dict(pattern: paper.Pattern) -> dict:
     return {
         "key": pattern.key,
@@ -4952,13 +5095,12 @@ def _generate_one_question_for_slot(
     questions = _apply_verb_guard(
         questions, topic, top_pages, drop_log, recent_questions, marks_by_level, pattern.paper_kind
     )
-    questions = _check_and_fix_bloom_levels(
+    questions = _check_quality_and_bloom_levels(
         questions, topic, top_pages, drop_log, recent_questions, marks_by_level, pattern.paper_kind
     )
     questions = _filter_grounded(questions, [(slot, window)], drop_log)
     if already_used_texts and questions:
         questions = _drop_near_duplicates(questions, drop_log, already_used_texts=already_used_texts)
-    questions = _check_answer_keys(questions, top_pages, drop_log)
     return questions[0] if questions else None
 
 
@@ -5002,6 +5144,11 @@ def generate_paper(db: Session, paper_row: Paper) -> None:
         for book_id in book_ids
     }
     next_window_index = {book_id: 0 for book_id in book_ids}
+    # Fix round 5 follow-up, item 3: remembers which window option "a" of
+    # an either_or pair landed on, so option "b" (always assigned right
+    # after, below) can try to land on a DIFFERENT unit of the SAME book
+    # instead of just whatever's next in line.
+    window_by_pair_option = {}
 
     groups = {}
     for slot in empty_slots:
@@ -5009,7 +5156,20 @@ def generate_paper(db: Session, paper_row: Paper) -> None:
         idx = next_window_index.get(slot.book_id, 0)
         if idx >= len(pool):
             continue
+
+        if slot.option == "b":
+            partner_window = window_by_pair_option.get((slot.number, "a"))
+            partner_unit = _unit_label_for_window(partner_window) if partner_window else None
+            if partner_unit is not None:
+                swap_idx = next(
+                    (j for j in range(idx, len(pool)) if _unit_label_for_window(pool[j]) not in (None, partner_unit)),
+                    None
+                )
+                if swap_idx is not None:
+                    pool[idx], pool[swap_idx] = pool[swap_idx], pool[idx]
         window = pool[idx]
+        if slot.option in ("a", "b"):
+            window_by_pair_option[(slot.number, slot.option)] = window
         next_window_index[slot.book_id] = idx + 1
         # Grouping key includes book_id (not just level/marks) so a single
         # generate_json call's numbered sources are ALWAYS all from one
@@ -5055,7 +5215,13 @@ def generate_paper(db: Session, paper_row: Paper) -> None:
         questions = _apply_verb_guard(
             questions, topic, top_pages, drop_log, recent_questions, marks_by_level, pattern.paper_kind
         )
-        questions = _check_and_fix_bloom_levels(
+        # Fix round 5 follow-up, item 1: ONE merged call does the Bloom-
+        # level check AND the answer-key/quality check together (see
+        # _check_quality_and_bloom_levels) -- the group's own top-up pass
+        # below runs this same merged check on whatever IT regenerates,
+        # so there's no separate answer-key call needed at the end of
+        # this group anymore.
+        questions = _check_quality_and_bloom_levels(
             questions, topic, top_pages, drop_log, recent_questions, marks_by_level, pattern.paper_kind
         )
         questions = _drop_near_duplicates(questions, drop_log, already_used_texts=paper_question_texts)
@@ -5064,13 +5230,13 @@ def generate_paper(db: Session, paper_row: Paper) -> None:
             questions, topic, top_pages, level_counts, drop_log, recent_questions, marks_by_level, pattern.paper_kind
         )
         questions = _filter_grounded(questions, slot_windows, drop_log)
-        # Fix round 5, item 1: ONE batched call verifies/fixes this whole
-        # group's answers+marking schemes, after everything else has
-        # already settled the group's final question set -- never one AI
-        # call per question, and any question it drops (circular/
-        # unsupported/mismatched) just leaves its slot empty for the
-        # widened-window retry pass below (which runs this same check too).
-        questions = _check_answer_keys(questions, top_pages, drop_log)
+        # Fix round 5 follow-up, item 2: top-up's own fresh candidates
+        # were never re-checked against the rest of the paper -- a
+        # duplicate introduced specifically during top-up could slip
+        # through uncaught. Re-running the SAME cheap check again here
+        # (Jaccard first, embeddings only if something actually shares
+        # vocabulary) catches that without adding any AI call.
+        questions = _drop_near_duplicates(questions, drop_log, already_used_texts=paper_question_texts)
         # Fix round 5, item 5: extends the Round 4 Bank near-duplicate
         # check (previously quiz-only) to paper-origin questions too.
         duplicate_of_by_text = _mark_bank_duplicates(db, paper_row.user_id, questions)

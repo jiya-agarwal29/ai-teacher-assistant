@@ -397,7 +397,17 @@ def _chunk_embed_and_save(db, book, book_id: int, page_records: list, filename: 
     embedding_model = embeddings.active_model_name()
 
     try:
+        # Fix round 5 follow-up, item 3: `chunks` is already in document
+        # order (chunk_parsed_document processes pages_data front to
+        # back), so a running "current unit" forward-fills onto every
+        # chunk until the next "Unit N"/"Chapter N"/"Module N" heading
+        # starts a new one -- most chunks don't carry the heading
+        # themselves, only whichever one just started that unit.
+        current_unit_label = None
         for chunk_index, (chunk_item, embedding) in enumerate(zip(chunks, embedding_vectors)):
+            detected_unit = document_parsers.detect_unit_label(chunk_item["content"])
+            if detected_unit:
+                current_unit_label = detected_unit
             db.add(Page(
                 book_id=book_id,
                 page_number=chunk_item["page_number"],
@@ -405,7 +415,8 @@ def _chunk_embed_and_save(db, book, book_id: int, page_records: list, filename: 
                 content=chunk_item["content"],
                 embedding=json.dumps(embedding.tolist()),
                 embedding_model=embedding_model,
-                is_front_matter=document_parsers.looks_like_front_matter(chunk_item["content"])
+                is_front_matter=document_parsers.looks_like_front_matter(chunk_item["content"]),
+                unit_label=current_unit_label
             ))
 
         book.pages_done = len(chunks)

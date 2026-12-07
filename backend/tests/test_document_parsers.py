@@ -352,3 +352,29 @@ def test_looks_like_front_matter_ignores_ordinary_body_text():
 def test_looks_like_front_matter_handles_empty_content():
     assert dp.looks_like_front_matter("") is False
     assert dp.looks_like_front_matter("   \n  \n") is False
+
+
+# -----------------------------
+# FIX ROUND 5 FOLLOW-UP, ITEM 3: either/or pairs need two options from
+# the same document but DIFFERENT units -- detect_unit_label finds the
+# "Unit N" / "Chapter N" / "Module N" heading that starts a new unit.
+# -----------------------------
+def test_detect_unit_label_matches_unit_chapter_and_module_headings():
+    assert dp.detect_unit_label("Unit 2\nPointers and arrays.") == "unit 2"
+    assert dp.detect_unit_label("## Chapter 3\nLinked lists.") == "chapter 3"
+    assert dp.detect_unit_label("MODULE IV\nGraphs and trees.") == "module iv"
+
+
+def test_detect_unit_label_ignores_a_sentence_that_merely_mentions_a_unit():
+    content = "This unit covers pointers in detail, building on Unit 1's basics."
+    assert dp.detect_unit_label(content) is None
+
+
+def test_detect_unit_label_requires_it_to_be_the_first_line():
+    content = "Pointers and Arrays\nCovered in Unit 2 of this course."
+    assert dp.detect_unit_label(content) is None
+
+
+def test_detect_unit_label_handles_empty_content():
+    assert dp.detect_unit_label("") is None
+    assert dp.detect_unit_label("   \n  \n") is None

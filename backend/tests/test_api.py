@@ -3511,7 +3511,7 @@ def test_sync_marking_scheme_drafts_a_scheme_matching_the_new_answer(client, pha
     book_id = _upload_paper_doc(client, headers, "sync_scheme.txt")
     paper_data = _create_paper(client, headers, [book_id], title="Sync Scheme Paper")
 
-    monkeypatch.setattr(llm_module, "generate_json", _make_paper_llm_fake())
+    monkeypatch.setattr(llm_module, "generate_json", _make_paper_llm_fake(monkeypatch))
     main.limiter.reset()
     client.post(f"/papers/{paper_data['id']}/generate", headers=headers)
     detail = client.get(f"/papers/{paper_data['id']}", headers=headers).json()
@@ -3538,7 +3538,7 @@ def test_sync_marking_scheme_rejects_a_scheme_that_doesnt_sum_right(client, phas
     book_id = _upload_paper_doc(client, headers, "sync_scheme_bad.txt")
     paper_data = _create_paper(client, headers, [book_id], title="Sync Scheme Bad Paper")
 
-    monkeypatch.setattr(llm_module, "generate_json", _make_paper_llm_fake())
+    monkeypatch.setattr(llm_module, "generate_json", _make_paper_llm_fake(monkeypatch))
     main.limiter.reset()
     client.post(f"/papers/{paper_data['id']}/generate", headers=headers)
     detail = client.get(f"/papers/{paper_data['id']}", headers=headers).json()
@@ -3581,7 +3581,7 @@ def test_sync_marking_scheme_is_owner_only(client, phase5b_headers, phase5b_othe
     book_id = _upload_paper_doc(client, headers, "sync_scheme_owner.txt")
     paper_data = _create_paper(client, headers, [book_id], title="Sync Scheme Owner Paper")
 
-    monkeypatch.setattr(llm_module, "generate_json", _make_paper_llm_fake())
+    monkeypatch.setattr(llm_module, "generate_json", _make_paper_llm_fake(monkeypatch))
     main.limiter.reset()
     client.post(f"/papers/{paper_data['id']}/generate", headers=headers)
     detail = client.get(f"/papers/{paper_data['id']}", headers=headers).json()
@@ -4454,114 +4454,172 @@ def test_drop_near_duplicates_already_used_texts_defaults_to_no_change(monkeypat
 
 
 # -----------------------------
-# FIX ROUND 5, ITEM 1 (PART A): a batched answer-key check verifies every
-# question's answer/marking scheme against its own source, fixes what it
-# can, and drops what it can't -- like _drop_near_duplicates, a pure
-# function of a question list + sources, tested directly (no HTTP/book
-# upload needed).
+# FIX ROUND 5 FOLLOW-UP, ITEM 1: the merged quality+bloom-level check
+# (_check_quality_and_bloom_levels) replaces the old, separate classifier
+# call and answer-key call with ONE combined call per pass -- like
+# _drop_near_duplicates, a pure-ish function of a question list + sources
+# (plus the few extra params needed for the regenerate-on-mismatch path),
+# tested directly (no HTTP/book upload needed). `level` in the fake's
+# response always matches each question's own bloom_level here, so these
+# tests exercise only the answer-key half; the Bloom-mismatch half (which
+# this same merged function also handles) has its own dedicated tests
+# elsewhere (regenerate-on-mismatch via the paper endpoints).
 # -----------------------------
 def _fake_window(content):
     import types
     return types.SimpleNamespace(content=content)
 
 
-def test_check_answer_keys_fixes_a_wrong_answer_and_marking_scheme(monkeypatch):
+def test_check_quality_and_bloom_levels_fixes_a_wrong_answer_and_marking_scheme(monkeypatch):
     import llm as llm_module
 
     top_pages = [(1.0, _fake_window("A process control block (PCB) stores process state."))]
     questions = [{
         "id": 1, "question": "What does a PCB store?", "correctAnswer": "Process Control Board details.",
-        "source_index": 1, "marks": 2, "marking_scheme": [{"point": "wrong", "marks": 2}]
+        "source_index": 1, "marks": 2, "marking_scheme": [{"point": "wrong", "marks": 2}],
+        "bloom_level": "remember",
     }]
 
     def fake(prompt, schema, system=None):
         return {"items": [{
-            "id": 1, "verdict": "wrong_answer", "reason": "PCB stands for Process Control Block.",
+            "id": 1, "level": "remember", "reused_example": False,
+            "verdict": "wrong_answer", "reason": "PCB stands for Process Control Block.",
             "corrected_answer": "Process Control Block state.",
             "corrected_marking_scheme": [{"point": "Correct term: Process Control Block", "marks": 2}]
         }]}
 
     monkeypatch.setattr(llm_module, "generate_json", fake)
-    result = main._check_answer_keys(questions, top_pages, [])
+    result = main._check_quality_and_bloom_levels(questions, "topic", top_pages, [])
 
     assert len(result) == 1
     assert result[0]["correctAnswer"] == "Process Control Block state."
     assert result[0]["marking_scheme"] == [{"point": "Correct term: Process Control Block", "marks": 2}]
+    assert result[0]["bloom_check"] == "verified"
 
 
-def test_check_answer_keys_drops_circular_and_unsupported_questions(monkeypatch):
+def test_check_quality_and_bloom_levels_drops_circular_and_unsupported_questions(monkeypatch):
     import llm as llm_module
 
     top_pages = [(1.0, _fake_window("Some real source content about loops."))]
     questions = [
-        {"id": 1, "question": "What is a loop?", "correctAnswer": "A loop.", "source_index": 1},
-        {"id": 2, "question": "What is private inheritance?", "correctAnswer": "x", "source_index": 1},
+        {"id": 1, "question": "What is a loop?", "correctAnswer": "A loop.", "source_index": 1,
+         "bloom_level": "remember"},
+        {"id": 2, "question": "What is private inheritance?", "correctAnswer": "x", "source_index": 1,
+         "bloom_level": "remember"},
     ]
 
     def fake(prompt, schema, system=None):
         return {"items": [
-            {"id": 1, "verdict": "circular", "reason": "the answer just repeats the stem"},
-            {"id": 2, "verdict": "unsupported", "reason": "private inheritance isn't covered in the source"},
+            {"id": 1, "level": "remember", "reused_example": False,
+             "verdict": "circular", "reason": "the answer just repeats the stem"},
+            {"id": 2, "level": "remember", "reused_example": False,
+             "verdict": "unsupported", "reason": "private inheritance isn't covered in the source"},
         ]}
 
     monkeypatch.setattr(llm_module, "generate_json", fake)
     drop_log = []
-    result = main._check_answer_keys(questions, top_pages, drop_log)
+    result = main._check_quality_and_bloom_levels(questions, "topic", top_pages, drop_log)
 
     assert result == []
     assert any("circular" in r and "repeats the stem" in r for r in drop_log)
     assert any("unsupported" in r and "private inheritance" in r for r in drop_log)
 
 
-def test_check_answer_keys_ignores_a_corrected_scheme_that_sums_wrong(monkeypatch):
+def test_check_quality_and_bloom_levels_ignores_a_corrected_scheme_that_sums_wrong(monkeypatch):
     import llm as llm_module
 
     top_pages = [(1.0, _fake_window("Some source content."))]
     original_scheme = [{"point": "original", "marks": 2}]
     questions = [{
         "id": 1, "question": "Q", "correctAnswer": "A", "source_index": 1,
-        "marks": 2, "marking_scheme": original_scheme
+        "marks": 2, "marking_scheme": original_scheme, "bloom_level": "remember",
     }]
 
     def fake(prompt, schema, system=None):
         return {"items": [{
-            "id": 1, "verdict": "wrong_answer", "reason": "x", "corrected_answer": "Fixed answer.",
+            "id": 1, "level": "remember", "reused_example": False,
+            "verdict": "wrong_answer", "reason": "x", "corrected_answer": "Fixed answer.",
             # Sums to 3, not the question's own 2 marks -- must be rejected.
             "corrected_marking_scheme": [{"point": "a", "marks": 2}, {"point": "b", "marks": 1}]
         }]}
 
     monkeypatch.setattr(llm_module, "generate_json", fake)
-    result = main._check_answer_keys(questions, top_pages, [])
+    result = main._check_quality_and_bloom_levels(questions, "topic", top_pages, [])
 
     assert result[0]["correctAnswer"] == "Fixed answer."
     assert result[0]["marking_scheme"] == original_scheme
 
 
-def test_check_answer_keys_degrades_gracefully_when_ai_is_busy(monkeypatch):
+def test_check_quality_and_bloom_levels_degrades_gracefully_when_ai_is_busy(monkeypatch):
     import llm as llm_module
 
     top_pages = [(1.0, _fake_window("content"))]
-    questions = [{"id": 1, "question": "Q", "correctAnswer": "A", "source_index": 1}]
+    questions = [{"id": 1, "question": "Q", "correctAnswer": "A", "source_index": 1, "bloom_level": "remember"}]
 
     def raise_busy(prompt, schema, system=None):
         raise llm_module.LLMUnavailableError("busy")
 
     monkeypatch.setattr(llm_module, "generate_json", raise_busy)
-    result = main._check_answer_keys(questions, top_pages, [])
+    result = main._check_quality_and_bloom_levels(questions, "topic", top_pages, [])
 
     assert result == questions
+    assert result[0]["bloom_check"] == "unchecked"
 
 
-def test_check_answer_keys_keeps_a_question_with_no_matching_response_item(monkeypatch):
+def test_check_quality_and_bloom_levels_keeps_a_question_with_no_matching_response_item(monkeypatch):
     import llm as llm_module
 
     top_pages = [(1.0, _fake_window("content"))]
-    questions = [{"id": 1, "question": "Q", "correctAnswer": "A", "source_index": 1}]
+    questions = [{"id": 1, "question": "Q", "correctAnswer": "A", "source_index": 1, "bloom_level": "remember"}]
 
     monkeypatch.setattr(llm_module, "generate_json", lambda prompt, schema, system=None: {"items": []})
-    result = main._check_answer_keys(questions, top_pages, [])
+    result = main._check_quality_and_bloom_levels(questions, "topic", top_pages, [])
 
     assert result == questions
+    assert result[0]["bloom_check"] == "unchecked"
+
+
+def test_check_quality_and_bloom_levels_regenerates_once_on_a_level_mismatch(monkeypatch):
+    """
+    The merged check still does the old classifier's "regenerate once,
+    then flag" dance -- this is the actual call-count win (one combined
+    call does both jobs every pass, including the recheck pass).
+    """
+    import llm as llm_module
+
+    top_pages = [(1.0, _fake_window("Some source content about recursion."))]
+    questions = [{
+        "id": 1, "question": "Define recursion.", "correctAnswer": "A.",
+        "source_index": 1, "bloom_level": "remember", "type": "short_answer",
+        "marks": 2, "marking_scheme": [{"point": "x", "marks": 2}],
+    }]
+    calls = {"quiz": 0, "quality": 0}
+
+    def fake(prompt, schema, system=None):
+        if schema is main.QUALITY_CHECK_SCHEMA:
+            calls["quality"] += 1
+            # First call: disagrees (mismatch -> triggers a regen). Second
+            # call (the recheck of the regenerated replacement): agrees.
+            level = "understand" if calls["quality"] == 1 else "remember"
+            return {"items": [{"id": 1, "level": level, "reused_example": False, "verdict": "ok", "reason": "ok"}]}
+
+        calls["quiz"] += 1
+        return {"questions": [{
+            "id": 1, "type": "mcq", "bloom_level": "remember",
+            "question": "A new question about recursion.", "explanation": "x", "source_index": 1,
+            "options": ["Option A", "Option B", "Option C", "Option D"], "correctAnswer": "A",
+            "marks": 2, "marking_scheme": [{"point": "x", "marks": 2}],
+        }]}
+
+    monkeypatch.setattr(llm_module, "generate_json", fake)
+    result = main._check_quality_and_bloom_levels(
+        questions, "topic", top_pages, [], marks_by_level={"remember": 2}, paper_kind="written"
+    )
+
+    assert calls["quiz"] == 1  # exactly one regeneration attempt
+    assert calls["quality"] == 2  # the first check + one recheck of the replacement
+    assert result[0]["bloom_check"] == "verified"
+    assert result[0]["question"] == "A new question about recursion."
 
 
 # --- Fix round 4, item 6: a near-duplicate of a question already in the
@@ -4795,33 +4853,53 @@ def _disable_near_duplicate_detection(monkeypatch):
     monkeypatch.setattr(main, "_jaccard_similarity", lambda text_a, text_b: 0.0)
 
 
-def _make_paper_llm_fake():
+def _make_paper_llm_fake(monkeypatch=None):
     """
     A generate_json fake good for the whole Phase 5B flow: for any
-    non-classifier schema, it invents exactly as many questions as the
-    prompt's "write exactly N question(s) at this level" bullets ask for,
-    each tagged with the requested bloom_level (and marks/marking_scheme
-    when the bullet is marks-aware), with source_index assigned 1..N in
-    call order so main.generate_paper's source_index-based slot matching
-    has something real to match against. For CLASSIFIER_SCHEMA calls it
-    agrees with whatever level each question text was invented at, so no
-    mismatch/regeneration branch fires unless a test overrides this fake.
+    non-classifier/non-quality-check schema, it invents exactly as many
+    questions as the prompt's "write exactly N question(s) at this
+    level" bullets ask for, each tagged with the requested bloom_level
+    (and marks/marking_scheme when the bullet is marks-aware), with
+    source_index assigned 1..N in call order so main.generate_paper's
+    source_index-based slot matching has something real to match
+    against. For CLASSIFIER_SCHEMA (plain Quiz Builder) or QUALITY_CHECK_
+    SCHEMA (paper generation's merged check) calls it agrees with
+    whatever level each question text was invented at -- and, for the
+    merged schema, always reports verdict "ok" too -- so no mismatch/
+    regeneration or answer-key-drop branch fires unless a test overrides
+    this fake.
+
+    `monkeypatch`, if given, also neutralizes near-duplicate detection
+    (see _disable_near_duplicate_detection) -- PAPER_BOOK_CONTENT's 40
+    paragraphs share almost all their real vocabulary verbatim, so two
+    different questions quoting two different windows of it would
+    otherwise often look like a near-duplicate once dedup runs more than
+    once per paper. Tests not about generation/duplication at all should
+    always pass their own `monkeypatch` fixture through here instead of
+    adding that call separately.
     """
     import main as main_module
     import paper as paper_module
+    if monkeypatch is not None:
+        _disable_near_duplicate_detection(monkeypatch)
     label_to_level = _paper_label_to_level_map()
     counter = {"n": 0}
     level_by_text = {}
 
     def fake(prompt, schema, system=None):
-        if schema is main_module.CLASSIFIER_SCHEMA:
+        if schema is main_module.CLASSIFIER_SCHEMA or schema is main_module.QUALITY_CHECK_SCHEMA:
             items = []
             tail = prompt.split("Questions:\n", 1)[1] if "Questions:\n" in prompt else ""
             for line in tail.strip().split("\n"):
-                m = re.match(r"(\d+)\.\s*(.*)", line.strip())
+                m = re.match(r"(\d+)\.\s*(?:\(grounded in source \[\d+\]\)\s*)?(.*)", line.strip())
                 if not m:
                     continue
-                items.append({"id": int(m.group(1)), "level": level_by_text.get(m.group(2).strip(), "remember")})
+                entry = {"id": int(m.group(1)), "level": level_by_text.get(m.group(2).strip(), "remember")}
+                if schema is main_module.QUALITY_CHECK_SCHEMA:
+                    entry["reused_example"] = False
+                    entry["verdict"] = "ok"
+                    entry["reason"] = "ok"
+                items.append(entry)
             return {"items": items}
 
         # Parse each numbered source's real text out of the prompt, so the
@@ -5123,7 +5201,7 @@ def test_generate_fills_all_slots_and_blueprint_actual_matches_plan(client, phas
     book_id = _upload_paper_doc(client, headers, "paper_generate_full.txt")
     paper_data = _create_paper(client, headers, [book_id], title="Full Generate Paper")
 
-    monkeypatch.setattr(llm_module, "generate_json", _make_paper_llm_fake())
+    monkeypatch.setattr(llm_module, "generate_json", _make_paper_llm_fake(monkeypatch))
 
     main.limiter.reset()
     res = client.post(f"/papers/{paper_data['id']}/generate", headers=headers)
@@ -5154,7 +5232,7 @@ def test_blueprint_actual_counts_flagged_question_at_detected_level(client, phas
     book_id = _upload_paper_doc(client, headers, "paper_blueprint_actual.txt")
     paper_data = _create_paper(client, headers, [book_id], title="Blueprint Actual Paper")
 
-    monkeypatch.setattr(llm_module, "generate_json", _make_paper_llm_fake())
+    monkeypatch.setattr(llm_module, "generate_json", _make_paper_llm_fake(monkeypatch))
     main.limiter.reset()
     client.post(f"/papers/{paper_data['id']}/generate", headers=headers)
     detail = client.get(f"/papers/{paper_data['id']}", headers=headers).json()
@@ -5230,7 +5308,7 @@ def test_generate_only_fills_slots_still_empty(client, phase5b_headers, monkeypa
     finally:
         db.close()
 
-    monkeypatch.setattr(llm_module, "generate_json", _make_paper_llm_fake())
+    monkeypatch.setattr(llm_module, "generate_json", _make_paper_llm_fake(monkeypatch))
     main.limiter.reset()
     res = client.post(f"/papers/{paper_data['id']}/generate", headers=headers)
     assert res.status_code == 202
@@ -5329,7 +5407,7 @@ def test_generate_exhausts_wait_budget_then_fails_and_retry_fills_empty_slots(
 
     # Retry with a working mock -- nothing was saved from the failed
     # attempt, so this fills every slot.
-    monkeypatch.setattr(llm_module, "generate_json", _make_paper_llm_fake())
+    monkeypatch.setattr(llm_module, "generate_json", _make_paper_llm_fake(monkeypatch))
     main.limiter.reset()
     res2 = client.post(f"/papers/{paper_data['id']}/generate", headers=headers)
     assert res2.status_code == 202
@@ -5368,7 +5446,7 @@ def test_generate_waits_out_two_busy_responses_then_succeeds_with_no_manual_retr
             db.close()
     monkeypatch.setattr(main.time, "sleep", fake_sleep)
 
-    real_fake = _make_paper_llm_fake()
+    real_fake = _make_paper_llm_fake(monkeypatch)
     busy_calls_left = [2]  # the very first two generate_json calls are "busy"
 
     def flaky_then_fake(prompt, schema, system=None):
@@ -5406,7 +5484,7 @@ def test_generate_resets_generation_started_at_on_each_call_and_status_exposes_i
     book_id = _upload_paper_doc(client, headers, "paper_started_at.txt")
     paper_data = _create_paper(client, headers, [book_id], title="Started At Paper")
 
-    monkeypatch.setattr(llm_module, "generate_json", _make_paper_llm_fake())
+    monkeypatch.setattr(llm_module, "generate_json", _make_paper_llm_fake(monkeypatch))
     main.limiter.reset()
     client.post(f"/papers/{paper_data['id']}/generate", headers=headers)
 
@@ -5472,7 +5550,7 @@ def test_swap_slot_accepts_matching_bank_question_and_flags_level_change(client,
     book_id = _upload_paper_doc(client, headers, "paper_swap.txt")
     paper_data = _create_paper(client, headers, [book_id], title="Swap Paper")
 
-    monkeypatch.setattr(llm_module, "generate_json", _make_paper_llm_fake())
+    monkeypatch.setattr(llm_module, "generate_json", _make_paper_llm_fake(monkeypatch))
     main.limiter.reset()
     client.post(f"/papers/{paper_data['id']}/generate", headers=headers)
     detail = client.get(f"/papers/{paper_data['id']}", headers=headers).json()
@@ -5517,7 +5595,7 @@ def test_swap_slot_rejects_wrong_marks_and_enforces_ownership(
     book_id = _upload_paper_doc(client, headers, "paper_swap_reject.txt")
     paper_data = _create_paper(client, headers, [book_id], title="Swap Reject Paper")
 
-    monkeypatch.setattr(llm_module, "generate_json", _make_paper_llm_fake())
+    monkeypatch.setattr(llm_module, "generate_json", _make_paper_llm_fake(monkeypatch))
     main.limiter.reset()
     client.post(f"/papers/{paper_data['id']}/generate", headers=headers)
     detail = client.get(f"/papers/{paper_data['id']}", headers=headers).json()
@@ -5563,7 +5641,7 @@ def test_regenerate_slot_writes_new_question_and_is_owner_only(
     book_id = _upload_paper_doc(client, headers, "paper_regen_slot.txt")
     paper_data = _create_paper(client, headers, [book_id], title="Regen Slot Paper")
 
-    monkeypatch.setattr(llm_module, "generate_json", _make_paper_llm_fake())
+    monkeypatch.setattr(llm_module, "generate_json", _make_paper_llm_fake(monkeypatch))
     main.limiter.reset()
     client.post(f"/papers/{paper_data['id']}/generate", headers=headers)
     detail = client.get(f"/papers/{paper_data['id']}", headers=headers).json()
@@ -5652,6 +5730,10 @@ def _make_single_question_fake(slot, classifier_level, question_suffix=""):
     def fake(prompt, schema, system=None):
         if schema is main.CLASSIFIER_SCHEMA:
             return {"items": [{"id": 1, "level": classifier_level}]}
+        if schema is main.QUALITY_CHECK_SCHEMA:
+            return {"items": [{
+                "id": 1, "level": classifier_level, "reused_example": False, "verdict": "ok", "reason": "ok"
+            }]}
         sources_text = prompt.split("Sources:\n", 1)[1] if "Sources:\n" in prompt else ""
         snippet = " ".join(sources_text.split()[:10])
         allowed_types = paper_module.allowed_types_for_slot(
@@ -5704,6 +5786,26 @@ def test_assign_source_windows_never_includes_a_front_matter_chunk(client, phase
             assert "Topic A" not in window.content
     finally:
         db.close()
+
+
+# --- Fix round 5 follow-up, item 3: _unit_label_for_window reads the
+# dominant detected unit off a window's own pages. ---
+def test_unit_label_for_window_returns_the_shared_label():
+    import types
+    window = types.SimpleNamespace(pages=[
+        types.SimpleNamespace(unit_label="unit 1"),
+        types.SimpleNamespace(unit_label="unit 1"),
+    ])
+    assert main._unit_label_for_window(window) == "unit 1"
+
+
+def test_unit_label_for_window_returns_none_with_no_detected_units():
+    import types
+    window = types.SimpleNamespace(pages=[
+        types.SimpleNamespace(unit_label=None),
+        types.SimpleNamespace(unit_label=None),
+    ])
+    assert main._unit_label_for_window(window) is None
 
 
 def _build_pptx_deck(slides: list) -> bytes:
@@ -5772,6 +5874,114 @@ def test_upload_marks_an_agenda_slide_as_front_matter_but_not_real_content(clien
         )
         assert any(p.is_front_matter and "Agenda" in p.content for p in pages)
         assert any(not p.is_front_matter and "memory address" in p.content for p in pages)
+    finally:
+        db.close()
+
+
+# --- Fix round 5 follow-up, item 3: unit_label forward-fills from
+# whichever slide/chunk last carried a "Unit N" heading. ---
+def test_upload_forward_fills_unit_label_from_each_unit_heading_slide(client, phase5b_headers):
+    headers = phase5b_headers
+    pptx_bytes = _build_pptx_deck([
+        ("Unit 1", ["Introduction to pointers."]),
+        ("Pointers", ["A pointer stores the memory address of another variable in C."]),
+        ("Arrays", ["An array is a contiguous block of memory holding same-typed elements."]),
+        ("Unit 2", ["Introduction to linked lists."]),
+        ("Linked Lists", ["A linked list node stores a value and a pointer to the next node."]),
+    ])
+
+    res = client.post(
+        "/upload-book", headers=headers,
+        files={"file": (
+            "units_upload.pptx", pptx_bytes,
+            "application/vnd.openxmlformats-officedocument.presentationml.presentation"
+        )}
+    )
+    assert res.status_code == 202, res.text
+    assert res.json()["status"] == "ready"
+    book_id = res.json()["book_id"]
+
+    db = TestSessionLocal()
+    try:
+        pages = (
+            db.query(main.Page)
+            .filter(main.Page.book_id == book_id)
+            .order_by(main.Page.page_number, main.Page.chunk_number)
+            .all()
+        )
+        assert any(p.unit_label == "unit 1" and "pointer stores" in p.content for p in pages)
+        assert any(p.unit_label == "unit 1" and "array is a contiguous" in p.content for p in pages)
+        assert any(p.unit_label == "unit 2" and "linked list node" in p.content for p in pages)
+    finally:
+        db.close()
+
+
+def test_generate_paper_either_or_pair_uses_different_units_of_same_book(client, phase5b_headers, monkeypatch):
+    """
+    Fix round 5 follow-up, item 3: an either_or pair's two options must
+    draw from the SAME document but DIFFERENT detected units -- not just
+    whichever two windows happen to be next in line, which (as set up
+    here) would otherwise both fall inside the very same unit.
+    """
+    import llm as llm_module
+
+    headers = phase5b_headers
+    book_id = _upload_paper_doc(client, headers, "unit_diversity.txt")
+
+    db = TestSessionLocal()
+    try:
+        db.query(main.Page).filter(main.Page.book_id == book_id).delete()
+        db.commit()
+        # 4 pages -> 4 windows (the either_or pair's 2 options + 2 plain
+        # slots below all share this one book). Pages 1-2 are "unit 1",
+        # pages 3-4 are "unit 2" -- the pair's two NATURAL consecutive
+        # windows (1 and 2) would both be "unit 1" without the fix.
+        for i in range(1, 5):
+            db.add(main.Page(
+                book_id=book_id, page_number=i, chunk_number=1,
+                content=(
+                    f"Explain concept number {i} in enough depth for a "
+                    f"ten mark analyze level answer about topic {i}."
+                ),
+                unit_label="unit 1" if i <= 2 else "unit 2",
+            ))
+        db.commit()
+    finally:
+        db.close()
+
+    pattern = {
+        "key": "unit_test", "name": "Unit Test", "duration_minutes": 60, "paper_kind": "written",
+        "sections": [
+            {"key": "X", "title": "Section X", "instructions": "Answer EITHER (a) OR (b).",
+             "marks_each": 10, "num_questions": 1, "choice": "either_or"},
+            {"key": "Y", "title": "Section Y", "instructions": "Answer all.",
+             "marks_each": 10, "num_questions": 2, "choice": "none"},
+        ],
+    }
+    bloom_targets = {"remember": 0, "understand": 0, "apply": 0, "analyze": 100, "evaluate": 0, "create": 0}
+    paper_data = _create_paper(
+        client, headers, [book_id], pattern=pattern, bloom_targets=bloom_targets, title="Unit Diversity Paper"
+    )
+
+    monkeypatch.setattr(llm_module, "generate_json", _make_paper_llm_fake(monkeypatch))
+    main.limiter.reset()
+    res = client.post(f"/papers/{paper_data['id']}/generate", headers=headers)
+    assert res.status_code == 202, res.text
+
+    detail = client.get(f"/papers/{paper_data['id']}", headers=headers).json()
+    pair_slots = [s for s in detail["slots"] if s["option"] is not None]
+    assert len(pair_slots) == 2
+    assert all(s["question"] is not None for s in pair_slots)
+
+    db = TestSessionLocal()
+    try:
+        units = []
+        for s in pair_slots:
+            question = db.query(main.Question).filter(main.Question.id == s["question"]["question_id"]).first()
+            page = db.query(main.Page).filter(main.Page.id == question.page_id).first()
+            units.append(page.unit_label)
+        assert units[0] != units[1]
+        assert set(units) == {"unit 1", "unit 2"}
     finally:
         db.close()
 
@@ -5885,7 +6095,7 @@ def test_regenerate_slot_syncs_flagged_warning_then_clears_it(client, phase5b_he
     book_id = _upload_paper_doc(client, headers, "regen_warning.txt")
     paper_data = _create_paper(client, headers, [book_id], title="Regen Warning Paper")
 
-    monkeypatch.setattr(llm_module, "generate_json", _make_paper_llm_fake())
+    monkeypatch.setattr(llm_module, "generate_json", _make_paper_llm_fake(monkeypatch))
     main.limiter.reset()
     client.post(f"/papers/{paper_data['id']}/generate", headers=headers)
     detail = client.get(f"/papers/{paper_data['id']}", headers=headers).json()
@@ -5930,7 +6140,7 @@ def test_regenerate_slot_retries_once_before_giving_up(client, phase5b_headers, 
     book_id = _upload_paper_doc(client, headers, "regen_retry.txt")
     paper_data = _create_paper(client, headers, [book_id], title="Regen Retry Paper")
 
-    monkeypatch.setattr(llm_module, "generate_json", _make_paper_llm_fake())
+    monkeypatch.setattr(llm_module, "generate_json", _make_paper_llm_fake(monkeypatch))
     main.limiter.reset()
     client.post(f"/papers/{paper_data['id']}/generate", headers=headers)
     detail = client.get(f"/papers/{paper_data['id']}", headers=headers).json()
@@ -5987,7 +6197,7 @@ def test_regenerate_slot_reports_the_real_reason_when_every_attempt_fails(client
     book_id = _upload_paper_doc(client, headers, "regen_always_fails.txt")
     paper_data = _create_paper(client, headers, [book_id], title="Regen Always Fails Paper")
 
-    monkeypatch.setattr(llm_module, "generate_json", _make_paper_llm_fake())
+    monkeypatch.setattr(llm_module, "generate_json", _make_paper_llm_fake(monkeypatch))
     main.limiter.reset()
     client.post(f"/papers/{paper_data['id']}/generate", headers=headers)
     detail = client.get(f"/papers/{paper_data['id']}", headers=headers).json()
@@ -6038,7 +6248,7 @@ def test_regenerate_slot_uses_a_wider_window_than_the_default(client, phase5b_he
     book_id = _upload_paper_doc(client, headers, "regen_wide_window.txt")
     paper_data = _create_paper(client, headers, [book_id], title="Regen Wide Window Paper")
 
-    monkeypatch.setattr(llm_module, "generate_json", _make_paper_llm_fake())
+    monkeypatch.setattr(llm_module, "generate_json", _make_paper_llm_fake(monkeypatch))
     main.limiter.reset()
     client.post(f"/papers/{paper_data['id']}/generate", headers=headers)
     detail = client.get(f"/papers/{paper_data['id']}", headers=headers).json()
@@ -6159,6 +6369,15 @@ def test_generate_paper_warns_when_a_book_has_no_distinct_content_left(client, p
     the first slot should actually get filled, and the paper should
     explain why the rest of that book's slots stayed empty instead of
     repeating it, rather than a generic per-slot message.
+
+    Fix round 5 follow-up, item 2: this also covers top-up specifically --
+    every group's FIRST attempt is dropped as a duplicate (none of them
+    is the very first one ever placed), which forces _top_up_missing_
+    levels to fire for every group, and top-up's own blind regeneration
+    attempt returns the exact same duplicate text again. The cross-paper
+    dedup check now re-runs after top-up too, so even top-up's own
+    duplicate gets caught -- this test would fail (more than one slot
+    filled) if that second pass were ever removed.
     """
     import llm as llm_module
 
@@ -6173,24 +6392,16 @@ def test_generate_paper_warns_when_a_book_has_no_distinct_content_left(client, p
         client, headers, [book_id], bloom_targets=single_level_targets, title="No Distinct Content Paper"
     )
 
-    # The cross-paper dedup check only runs on a group's FIRST attempt,
-    # not on _top_up_missing_levels' own blind refill of whatever that
-    # leaves short (a documented, narrow gap -- re-checking every retry
-    # would mean an extra embedding pass on every top-up, and top-up
-    # already exists for a rare path). So the retry this fake gets after
-    # its first (duplicate, correctly dropped) answer returns something
-    # deliberately ungrounded instead -- simulating top-up's own attempt
-    # independently not panning out, which keeps the slot empty the same
-    # way a real one legitimately sometimes does.
-    calls_by_group = {}
-
     def fake(prompt, schema, system=None):
-        if schema is main.CLASSIFIER_SCHEMA:
+        if schema is main.QUALITY_CHECK_SCHEMA:
             # Every question here is written for "understand" -- always
-            # agree, so no bloom-mismatch regeneration ever fires.
+            # agree, and always "ok", so no bloom-mismatch regeneration
+            # or answer-key drop ever fires; this test is purely about
+            # near-duplicate detection.
             tail = prompt.split("Questions:\n", 1)[1] if "Questions:\n" in prompt else ""
             items = [
-                {"id": int(m.group(1)), "level": "understand"}
+                {"id": int(m.group(1)), "level": "understand", "reused_example": False,
+                 "verdict": "ok", "reason": "ok"}
                 for m in (re.match(r"(\d+)\.", line.strip()) for line in tail.strip().split("\n")) if m
             ]
             return {"items": items}
@@ -6206,14 +6417,11 @@ def test_generate_paper_warns_when_a_book_has_no_distinct_content_left(client, p
             marks_int = int(marks) if marks is not None else 2
             allowed_types = main.paper.allowed_types_for_slot(level_key, marks_int, "written") or ["short_answer"]
             chosen_type = allowed_types[0]
-            calls_by_group[marks_int] = calls_by_group.get(marks_int, 0) + 1
-            is_retry = calls_by_group[marks_int] > 1
             for idx in range(count):
-                if is_retry:
-                    text = "Something completely unrelated to anything in any source."
-                else:
-                    # The exact same text every single time, regardless of slot.
-                    text = "Explain routing tables in packet forwarding."
+                # The exact same text every single time, regardless of
+                # slot, group, or whether this is the main pass or
+                # top-up's own regeneration attempt.
+                text = "Explain routing tables in packet forwarding."
                 q = {
                     "id": idx + 1, "type": chosen_type, "bloom_level": level_key,
                     "question": text,
@@ -6250,7 +6458,7 @@ def test_swap_slot_syncs_flagged_warning_from_bank_question(client, phase5b_head
     book_id = _upload_paper_doc(client, headers, "swap_warning.txt")
     paper_data = _create_paper(client, headers, [book_id], title="Swap Warning Paper")
 
-    monkeypatch.setattr(llm_module, "generate_json", _make_paper_llm_fake())
+    monkeypatch.setattr(llm_module, "generate_json", _make_paper_llm_fake(monkeypatch))
     main.limiter.reset()
     client.post(f"/papers/{paper_data['id']}/generate", headers=headers)
     detail = client.get(f"/papers/{paper_data['id']}", headers=headers).json()
@@ -6291,7 +6499,7 @@ def test_delete_paper_keeps_bank_questions(client, phase5b_headers, monkeypatch)
     book_id = _upload_paper_doc(client, headers, "paper_delete.txt")
     paper_data = _create_paper(client, headers, [book_id], title="Delete Paper")
 
-    monkeypatch.setattr(llm_module, "generate_json", _make_paper_llm_fake())
+    monkeypatch.setattr(llm_module, "generate_json", _make_paper_llm_fake(monkeypatch))
     main.limiter.reset()
     client.post(f"/papers/{paper_data['id']}/generate", headers=headers)
     detail = client.get(f"/papers/{paper_data['id']}", headers=headers).json()
@@ -6320,7 +6528,7 @@ def test_question_bank_origin_usage_filter_and_delete_unused(client, phase5b_hea
     book_id = _upload_paper_doc(client, headers, "qbank_origin.txt")
     paper_data = _create_paper(client, headers, [book_id], title="QBank Origin Paper")
 
-    monkeypatch.setattr(llm_module, "generate_json", _make_paper_llm_fake())
+    monkeypatch.setattr(llm_module, "generate_json", _make_paper_llm_fake(monkeypatch))
     main.limiter.reset()
     client.post(f"/papers/{paper_data['id']}/generate", headers=headers)
     detail = client.get(f"/papers/{paper_data['id']}", headers=headers).json()
@@ -6414,7 +6622,7 @@ def test_delete_book_empties_paper_slots(client, phase5b_headers, monkeypatch):
     book_id = _upload_paper_doc(client, headers, "paper_book_delete.txt")
     paper_data = _create_paper(client, headers, [book_id], title="Book Delete Paper")
 
-    monkeypatch.setattr(llm_module, "generate_json", _make_paper_llm_fake())
+    monkeypatch.setattr(llm_module, "generate_json", _make_paper_llm_fake(monkeypatch))
     main.limiter.reset()
     client.post(f"/papers/{paper_data['id']}/generate", headers=headers)
 
@@ -6447,7 +6655,7 @@ def test_export_rejects_unknown_kind(client, phase5b_headers, monkeypatch):
     headers = phase5b_headers
     book_id = _upload_paper_doc(client, headers, "export_bad_kind.txt")
     paper_data = _create_paper(client, headers, [book_id], title="Export Bad Kind Paper")
-    monkeypatch.setattr(llm_module, "generate_json", _make_paper_llm_fake())
+    monkeypatch.setattr(llm_module, "generate_json", _make_paper_llm_fake(monkeypatch))
     main.limiter.reset()
     client.post(f"/papers/{paper_data['id']}/generate", headers=headers)
 
@@ -6461,7 +6669,7 @@ def test_export_owner_only(client, phase5b_headers, phase5b_other_headers, monke
     headers = phase5b_headers
     book_id = _upload_paper_doc(client, headers, "export_owner.txt")
     paper_data = _create_paper(client, headers, [book_id], title="Export Owner Paper")
-    monkeypatch.setattr(llm_module, "generate_json", _make_paper_llm_fake())
+    monkeypatch.setattr(llm_module, "generate_json", _make_paper_llm_fake(monkeypatch))
     main.limiter.reset()
     client.post(f"/papers/{paper_data['id']}/generate", headers=headers)
 
@@ -6505,7 +6713,7 @@ def test_export_student_succeeds_with_correct_content_type_and_filename(client, 
     headers = phase5b_headers
     book_id = _upload_paper_doc(client, headers, "export_ok.txt")
     paper_data = _create_paper(client, headers, [book_id], title="Export OK Paper")
-    monkeypatch.setattr(llm_module, "generate_json", _make_paper_llm_fake())
+    monkeypatch.setattr(llm_module, "generate_json", _make_paper_llm_fake(monkeypatch))
     main.limiter.reset()
     client.post(f"/papers/{paper_data['id']}/generate", headers=headers)
 
@@ -6522,7 +6730,7 @@ def test_export_filename_strips_unsafe_characters(client, phase5b_headers, monke
     headers = phase5b_headers
     book_id = _upload_paper_doc(client, headers, "export_unsafe_name.txt")
     paper_data = _create_paper(client, headers, [book_id], title="Mid/Sem: Exam? 2026*")
-    monkeypatch.setattr(llm_module, "generate_json", _make_paper_llm_fake())
+    monkeypatch.setattr(llm_module, "generate_json", _make_paper_llm_fake(monkeypatch))
     main.limiter.reset()
     client.post(f"/papers/{paper_data['id']}/generate", headers=headers)
 
@@ -7139,7 +7347,7 @@ def test_paper_generate_logs_event_only_when_it_reaches_ready(client, phase5b_he
     book_id = _upload_paper_doc(client, headers, "analytics_paper_generated.txt")
     paper_data = _create_paper(client, headers, [book_id], title="Analytics Paper Generated")
 
-    monkeypatch.setattr(llm_module, "generate_json", _make_paper_llm_fake())
+    monkeypatch.setattr(llm_module, "generate_json", _make_paper_llm_fake(monkeypatch))
     main.limiter.reset()
     res = client.post(f"/papers/{paper_data['id']}/generate", headers=headers)
     assert res.status_code == 202
@@ -7562,7 +7770,7 @@ def test_summary_paper_coverage_uses_detected_level_for_a_flagged_question(clien
     book_id = _upload_paper_doc(client, headers, "analytics_paper_coverage.txt")
     paper_data = _create_paper(client, headers, [book_id], title="Analytics Coverage Paper")
 
-    monkeypatch.setattr(llm_module, "generate_json", _make_paper_llm_fake())
+    monkeypatch.setattr(llm_module, "generate_json", _make_paper_llm_fake(monkeypatch))
     main.limiter.reset()
     client.post(f"/papers/{paper_data['id']}/generate", headers=headers)
     detail = client.get(f"/papers/{paper_data['id']}", headers=headers).json()
@@ -7667,7 +7875,7 @@ def test_delete_analytics_clears_only_analytics_and_users_are_isolated(client, m
         json={"topic": "Delete Test", "answers": [{"question_type": "mcq", "is_correct": True, "self_graded": False}]}
     ).status_code == 200
     paper_data = _create_paper(client, headers_a, [book_id], title="Delete Test Paper")
-    monkeypatch.setattr(llm_module, "generate_json", _make_paper_llm_fake())
+    monkeypatch.setattr(llm_module, "generate_json", _make_paper_llm_fake(monkeypatch))
     main.limiter.reset()
     client.post(f"/papers/{paper_data['id']}/generate", headers=headers_a)
 
@@ -8059,4 +8267,3 @@ def test_import_conversations_rejects_bad_sizes_and_roles(client):
     # None of the above should have actually imported anything.
     assert client.get("/conversations/import-status", headers=headers).json() == {"imported": False}
     assert client.get("/conversations", headers=headers).json() == []
-

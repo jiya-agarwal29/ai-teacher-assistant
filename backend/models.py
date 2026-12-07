@@ -71,6 +71,16 @@ class Page(Base):
     # written "about the document itself" (Fix round 5, item 3).
     is_front_matter = Column(Boolean, nullable=False, server_default="false", default=False)
 
+    # The syllabus unit ("unit 2", "chapter 3", ...) this chunk belongs
+    # to -- set by document_parsers.detect_unit_label on whichever chunk
+    # starts a new unit, forward-filled onto every later chunk until the
+    # next one by jobs.py's ingestion pipeline. Null for a document with
+    # no detected unit structure, or for any chunk before the first
+    # detected heading. Lets an either/or pair be required to draw its
+    # two options from the SAME document but DIFFERENT units (Fix round
+    # 5 follow-up, item 3).
+    unit_label = Column(String(50), nullable=True)
+
 
 class DocumentPage(Base):
     """
