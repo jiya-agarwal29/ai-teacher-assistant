@@ -255,8 +255,9 @@ def test_plan_mid_sem_50_balanced_every_unit_used():
 def test_plan_mid_sem_50_balanced_sections_a_and_b_use_at_least_two_units():
     # Phase 5A fix: with 2+ units, no section with 2+ questions may come
     # from a single unit. Section A (5 questions) and Section B (5
-    # questions) both qualify; Section C is all either_or pairs, which
-    # already guarantee 2+ units per pair on their own.
+    # questions) both qualify; Section C is all either_or pairs (each
+    # pair now drawing a single shared unit for both options -- Fix round
+    # 5, item 9) so it isn't checked here.
     pattern = paper.PRESET_PATTERNS["mid_sem_50"]
     result = paper.plan_paper(pattern, paper.BLOOM_PRESETS["balanced"], UNITS_3)
     units_by_section = {}
@@ -334,7 +335,11 @@ def test_plan_mid_sem_50_balanced_units_including_alternatives_counts_both_optio
         assert with_alt[uid] >= by_unit[uid]
 
 
-def test_plan_mid_sem_50_balanced_either_or_options_share_level_and_marks_differ_in_unit():
+def test_plan_mid_sem_50_balanced_either_or_options_share_level_marks_and_unit():
+    # Fix round 5, item 9: both options of an either_or pair must come
+    # from the SAME unit/document -- otherwise a student could skip
+    # studying a whole unit entirely just by always picking whichever
+    # option matches the one they prepared.
     pattern = paper.PRESET_PATTERNS["mid_sem_50"]
     result = paper.plan_paper(pattern, paper.BLOOM_PRESETS["balanced"], UNITS_3)
     pairs = {}
@@ -348,7 +353,7 @@ def test_plan_mid_sem_50_balanced_either_or_options_share_level_and_marks_differ
         a, b = options
         assert a["bloom_level"] == b["bloom_level"]
         assert a["marks"] == b["marks"]
-        assert a["unit_id"] != b["unit_id"]
+        assert a["unit_id"] == b["unit_id"]
 
 
 def test_plan_mid_sem_50_balanced_sums_match_marks_on_paper():

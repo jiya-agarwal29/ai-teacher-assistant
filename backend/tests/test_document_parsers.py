@@ -301,3 +301,54 @@ def test_chunk_does_not_mix_table_split_pieces_with_unrelated_text():
     assert len(table_chunks) > 1
     for chunk in table_chunks:
         assert chunk["content"].startswith(header)
+
+
+# -----------------------------
+# FIX ROUND 5, ITEM 3: no questions "about the document itself" -- title/
+# agenda/contents/objectives pages and table-of-contents listings must be
+# recognized so generation can skip them.
+# -----------------------------
+def test_looks_like_front_matter_flags_a_bare_agenda_slide():
+    content = "## Agenda\n- Introduction\n- Loops\n- Arrays\n- Functions"
+    assert dp.looks_like_front_matter(content) is True
+
+
+def test_looks_like_front_matter_flags_table_of_contents_dot_leaders():
+    content = (
+        "Table of Contents\n"
+        "Chapter 1: Introduction .................. 1\n"
+        "Chapter 2: Variables ..................... 8\n"
+        "Chapter 3: Loops ......................... 15\n"
+        "Chapter 4: Functions ..................... 22\n"
+    )
+    assert dp.looks_like_front_matter(content) is True
+
+
+def test_looks_like_front_matter_ignores_a_real_overview_page_with_actual_explanation():
+    content = (
+        "## Overview\n"
+        "This unit introduces pointers in C++, how they relate to memory "
+        "addresses, and why they matter for dynamic allocation. We will "
+        "also cover pointer arithmetic and common pitfalls such as dangling "
+        "pointers and memory leaks in long-running programs."
+    )
+    assert dp.looks_like_front_matter(content) is False
+
+
+def test_looks_like_front_matter_ignores_a_heading_that_merely_contains_a_number():
+    content = "## Unit 3: Classes and Objects\nA class bundles data and the functions that operate on it."
+    assert dp.looks_like_front_matter(content) is False
+
+
+def test_looks_like_front_matter_ignores_ordinary_body_text():
+    content = (
+        "A process control block (PCB) stores the state of a process, "
+        "including its program counter, registers, and memory limits. "
+        "The operating system switches PCBs during a context switch."
+    )
+    assert dp.looks_like_front_matter(content) is False
+
+
+def test_looks_like_front_matter_handles_empty_content():
+    assert dp.looks_like_front_matter("") is False
+    assert dp.looks_like_front_matter("   \n  \n") is False

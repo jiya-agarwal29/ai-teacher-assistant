@@ -654,6 +654,18 @@ export const api = {
     }),
 
     /**
+     * POST /questions/{id}/sync-marking-scheme {correct_answer, explanation?}
+     * -- drafts a marking scheme matching an edited answer (Fix round 5,
+     * item 2). Never saved server-side; the caller still reviews/adjusts
+     * the result and saves it via `update` like any other edit.
+     */
+    syncMarkingScheme: (id, correctAnswer, explanation) => request(`/questions/${id}/sync-marking-scheme`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ correct_answer: correctAnswer, explanation: explanation || null }),
+    }),
+
+    /**
      * DELETE /questions/{id}
      */
     delete: (id) => request(`/questions/${id}`, {

@@ -50,11 +50,31 @@ NO_DIRECT_ANSWER_CONSTRAINT = (
 # ideas from the sources into something the sources don't already spell
 # out as one finished answer. See also the matching checker-side rule in
 # main.py's CHECKER_DIRECT_ANSWER_RULE.
+#
+# Fix round 5, item 8: the question itself enumerating every required
+# part/component/step is the same problem from the other direction -- it
+# turns "design something" into "assemble these listed pieces", leaving no
+# actual design choice open (two real papers had Create questions that did
+# exactly this, which also made the checker read them as Understand).
 NO_COPIED_PLAN_CONSTRAINT = (
     "The thing the student designs/proposes must NOT already be written "
     "out in the sources as a ready-made plan, list, or checklist to copy -- "
     "combine ideas from the sources into something new (a different "
-    "setting, constraint, or goal than any plan already given there)."
+    "setting, constraint, or goal than any plan already given there). The "
+    "question's OWN TEXT must not enumerate the required parts/components/"
+    "steps either -- state only the goal and the scenario, and leave it to "
+    "the student to decide what the design actually contains."
+)
+
+# Fix round 5, item 8: a vague, generic correctAnswer ("A comprehensive
+# design incorporating the relevant concepts...") can't actually be marked
+# against and gives the student nothing concrete to compare their own
+# answer to.
+CREATE_SAMPLE_ANSWER_CONSTRAINT = (
+    "correctAnswer must be one concrete, short sample answer that actually "
+    "satisfies what was asked (e.g. a brief class outline, a short ordered "
+    "step list, a small worked plan) -- never vague boilerplate like 'A "
+    "comprehensive design incorporating the relevant concepts.'"
 )
 
 
@@ -181,6 +201,7 @@ LEVELS = (
             "Ask the student to design, propose or plan something new using "
             "the concepts. " + SHARED_SOURCE_CONSTRAINT
             + " " + NO_DIRECT_ANSWER_CONSTRAINT + " " + NO_COPIED_PLAN_CONSTRAINT
+            + " " + CREATE_SAMPLE_ANSWER_CONSTRAINT
         ),
     ),
 )

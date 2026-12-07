@@ -45,6 +45,19 @@ def test_understand_prompt_rules_forbid_a_reworded_confirm_or_deny():
     assert "confirm" in rules or "deny" in rules
 
 
+# --- Fix round 5, item 8: Create questions must leave design choices
+# open, and their reference answers must be concrete, not boilerplate. ---
+def test_create_prompt_rules_forbid_the_question_listing_required_parts():
+    rules = bloom.get_level("create").prompt_rules.lower()
+    assert "enumerate" in rules or "list the required" in rules or "own text must not" in rules
+
+
+def test_create_prompt_rules_require_a_concrete_sample_answer():
+    rules = bloom.get_level("create").prompt_rules.lower()
+    assert "concrete" in rules
+    assert "comprehensive design incorporating" in rules  # the boilerplate it must avoid
+
+
 def test_levels_are_in_canonical_order_one_through_six():
     assert bloom.level_keys() == [
         "remember", "understand", "apply", "analyze", "evaluate", "create"

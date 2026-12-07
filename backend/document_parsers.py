@@ -463,6 +463,61 @@ def _split_table_into_chunk_texts(rows: list, chunk_size: int) -> list:
     return chunk_texts
 
 
+# Fix round 5, item 3: a chunk that is purely structural/navigational --
+# a title slide, an agenda/contents/objectives page, or a table-of-
+# contents listing -- carries nothing a question could meaningfully be
+# about, so it must never be offered to quiz/paper generation as source
+# content. These are the headings real teaching material almost never
+# uses as ITS OWN first line (a genuine "## Overview" page that goes on to
+# actually explain something is still protected below -- see
+# looks_like_front_matter's body check).
+_FRONT_MATTER_HEADINGS = frozenset({
+    "contents", "table of contents", "agenda", "outline", "course outline",
+    "syllabus", "index", "overview", "objectives", "learning objectives",
+    "learning outcomes", "course objectives", "unit plan", "topics covered",
+    "course content", "session plan", "introduction",
+})
+
+# A dot/dash-leader table-of-contents line: "Chapter 3: Arrays .......... 42"
+# or "Unit 2 - Loops - 17". Needs the leader run (2+ of space/dot/dash) so a
+# genuine heading that merely ends in a number ("Unit 3: Classes and
+# Objects") never matches.
+_TOC_LEADER_LINE = re.compile(r'^.{3,80}[\s.\-–—]{2,}\d{1,4}$')
+
+
+def looks_like_front_matter(content: str) -> bool:
+    """
+    True for a chunk that's a title/agenda/contents/objectives page or a
+    table-of-contents listing rather than actual teaching content --
+    deterministic text heuristic, no AI call (Fix round 5, item 3).
+    """
+    if not content or not content.strip():
+        return False
+
+    lines = [line.strip() for line in content.split("\n") if line.strip()]
+    if not lines:
+        return False
+
+    toc_leader_count = sum(1 for line in lines if _TOC_LEADER_LINE.match(line))
+    if toc_leader_count >= 3 and toc_leader_count >= len(lines) * 0.5:
+        return True
+
+    # Strip a leading markdown heading marker ("## Agenda" -> "agenda") so
+    # pptx slide titles and docx Heading-styled lines compare the same way.
+    first_line = re.sub(r'^#+\s*', '', lines[0]).strip().lower()
+    if first_line not in _FRONT_MATTER_HEADINGS:
+        return False
+
+    # The heading alone isn't enough -- a real content page can start with
+    # "## Overview" and then go on to actually explain several paragraphs
+    # of material. Only treat it as front matter when what follows also
+    # looks like a bare list: short lines, no real sentences.
+    body_lines = lines[1:]
+    if not body_lines:
+        return True
+    return not any(len(line.split()) > 12 or line.count('.') >= 2 for line in body_lines)
+
+
 def chunk_parsed_document(pages_data: list, chunk_size=150, overlap=30) -> list:
     """
     Splits page content semantically. Groups consecutive lines/sentences

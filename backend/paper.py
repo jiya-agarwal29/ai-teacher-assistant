@@ -423,9 +423,15 @@ def _assign_units(groups: list, pattern: Pattern, units: list) -> dict:
     the standard largest-remainder answer; a cruder split like 3/1/1
     would over-represent the heaviest unit relative to its actual share).
     Groups within a section are assigned to whichever quota-holding unit
-    needs it most (most seats still unused); either_or pairs always draw
-    two DIFFERENT units for their two options (when 2+ units exist), which
-    on its own already guarantees that section isn't monotone.
+    needs it most (most seats still unused).
+
+    Fix round 5, item 9: an either_or pair's two options draw the SAME
+    unit (both its quota draws), never two different ones -- the two
+    options are still grounded in different content within that unit (see
+    generate_paper's non-overlapping source windows), but they must cover
+    the same unit, or a student could skip studying a whole unit entirely
+    just by always picking whichever option matches the one they
+    prepared.
 
     Returns {
       "unit_by_slot_index": {...},
@@ -466,10 +472,8 @@ def _assign_units(groups: list, pattern: Pattern, units: list) -> dict:
     # whichever happens to be first in `unit_ids`.
     global_draws = {uid: 0 for uid in unit_ids}
 
-    def _pick_quota_unit(quota_remaining, exclude=None):
-        candidates = [uid for uid in unit_ids if uid != exclude and quota_remaining.get(uid, 0) > 0]
-        if not candidates:
-            candidates = [uid for uid in unit_ids if uid != exclude] or list(unit_ids)
+    def _pick_quota_unit(quota_remaining):
+        candidates = [uid for uid in unit_ids if quota_remaining.get(uid, 0) > 0] or list(unit_ids)
         chosen = min(candidates, key=lambda uid: (-quota_remaining.get(uid, 0), global_draws[uid]))
         global_draws[chosen] += 1
         return chosen
@@ -489,10 +493,8 @@ def _assign_units(groups: list, pattern: Pattern, units: list) -> dict:
             if len(group) == 2:
                 u1 = _pick_quota_unit(quota_remaining)
                 quota_remaining[u1] -= 1
-                exclude = u1 if len(unit_ids) >= 2 else None
-                u2 = _pick_quota_unit(quota_remaining, exclude=exclude)
-                quota_remaining[u2] -= 1
-                unit_pair_by_group[gi] = (u1, u2)
+                quota_remaining[u1] -= 1  # both options draw from the same unit
+                unit_pair_by_group[gi] = (u1, u1)
             else:
                 u = _pick_quota_unit(quota_remaining)
                 quota_remaining[u] -= 1

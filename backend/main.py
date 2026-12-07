@@ -396,6 +396,14 @@ DOCUMENT_SUMMARIZE_TOPIC_TOP_K = 15
 
 AI_BUSY_DETAIL = "AI service is busy. Please try again in a minute."
 
+# Fix round 5, item 10: a single-slot regenerate used to make exactly ONE
+# generate -> validate attempt, so an unlucky sample (a near-duplicate, a
+# verb-guard rejection, a grounding miss) gave up immediately with a generic
+# 422 -- even though an identical manual retry right after routinely
+# succeeded, since it was just a fresh independent attempt. Two attempts
+# here closes that gap without turning this into an unbounded retry loop.
+REGENERATE_SLOT_MAX_ATTEMPTS = 2
+
 PENDING_DOCUMENTS_MESSAGE = "Your documents are still being processed or waiting for review."
 
 # Fix round 2, item 10: friendlier than the old flat refusal -- tells the
@@ -600,7 +608,13 @@ QUIZ_PROMPT_RULES = (
     "Use ONLY the provided numbered sources -- never invent facts. No question's "
     "text may reveal or hint at its own correct answer. For type mcq, provide "
     "exactly 4 distinct, plausible options and set correctAnswer to the letter "
-    "(A, B, C, or D) of the correct one. For type true_false, set options to "
+    "(A, B, C, or D) of the correct one. Avoid a stem phrased as \"which of the "
+    "following is NOT ...\" or \"which is NOT a feature/part of ...\" unless "
+    "every wrong option is wrong for a clear factual reason -- not merely "
+    "because the sources happen not to mention it, which would make a real, "
+    "correct term look like the answer just for being absent from the notes' "
+    "own list. Prefer a positive stem (\"which of the following IS ...\") "
+    "instead. For type true_false, set options to "
     "[\"True\", \"False\"] and correctAnswer to \"A\" or \"B\" -- mix true and false "
     "answers across the quiz rather than always picking the same one. For every "
     "other type, correctAnswer is the actual answer text (not a letter) and "
@@ -612,7 +626,9 @@ QUIZ_PROMPT_RULES = (
     "underlying concept or scenario setup, even if worded differently. Every "
     "question needs a source_index (the number of the source chunk it's "
     "grounded in) and a bloom_level matching exactly the level it was written "
-    f"for below. {MATH_PLAIN_TEXT_RULE}"
+    "for below. Keep each question's own text short -- about 2-3 lines: a "
+    "brief scenario (if one is needed) plus one clear task, not a long "
+    f"multi-paragraph setup. {MATH_PLAIN_TEXT_RULE}"
 )
 
 # A question's Bloom level is chosen when it's written (here, by the prompt
@@ -799,14 +815,25 @@ def _bloom_level_descriptions_block() -> str:
 # Apply and above) from the checker's side: even a question phrased with an
 # "Apply"/"Analyze"/etc. verb is really no harder than Understand if the
 # sources just hand over the answer.
+#
+# Fix round 5, item 8: the "ready-made plan" clause used to fire whenever
+# the sources contained ANY list/checklist touching the question's topic,
+# even when the student's actual design task was a different setting/goal
+# from that list -- every real document has SOME list near most topics, so
+# this reliably downgraded genuine Create questions to Understand (0% of
+# two whole papers' Create questions survived the check). It must now only
+# fire when the sources hand over the EXACT thing being asked for, not
+# merely something related.
 CHECKER_DIRECT_ANSWER_RULE = (
     "If the answer is stated directly (or almost word for word) in the "
     "sources, the question is at most Understand, whatever verbs it uses. "
-    "This also applies when the sources already contain the full answer as "
-    "a ready-made plan, list, or comparison table (e.g. a design or "
-    "hardening checklist copied straight from the text) -- that is still at "
-    "most Understand, not Create, even if the question asks the student to "
-    "'design' or 'propose' it."
+    "For a question that asks the student to design/propose/create "
+    "something: downgrade to Understand ONLY if the sources already give "
+    "that EXACT same design/plan, ready to copy out as the answer. A "
+    "source that merely lists related concepts, steps, or components the "
+    "student must creatively combine, reorder, or adapt into a DIFFERENT "
+    "design/scenario is NOT a direct answer -- that is still genuine "
+    "Create, not Understand."
 )
 
 
@@ -1118,7 +1145,7 @@ def _shares_grounding_terms(text_a: str, text_b: str, min_shared: int = 2) -> bo
     return len(_grounding_terms(text_a) & _grounding_terms(text_b)) >= min_shared
 
 
-def _drop_near_duplicates(questions: list, drop_log: list = None) -> list:
+def _drop_near_duplicates(questions: list, drop_log: list = None, already_used_texts: list = None) -> list:
     """
     _validate_quiz_questions already drops *exact*-text duplicates; this
     catches near-identical rewordings it wouldn't. Two checks, either one
@@ -1137,39 +1164,61 @@ def _drop_near_duplicates(questions: list, drop_log: list = None) -> list:
          least one pair actually needs it; a busy embedding service just
          means that escalation is skipped, same as the Jaccard-only
          behaviour before this fix existed.
+
+    `already_used_texts` (Fix round 5, item 5): question texts already
+    placed elsewhere in the SAME paper (earlier generation groups/slots) --
+    checked the exact same two-stage way, so a near-duplicate of an
+    earlier group's question is caught here too, not just within this one
+    batch. These texts are never themselves dropped (they're already
+    committed); they only ever block a question in `questions`.
     """
     texts = [q["question"] for q in questions]
+    extra_texts = already_used_texts or []
     n = len(questions)
+    m = len(extra_texts)
+    all_texts = texts + extra_texts
 
     jaccard_by_pair = {}
     candidate_pairs = []
     for i in range(n):
-        for j in range(i + 1, n):
-            jaccard = _jaccard_similarity(texts[i], texts[j])
+        for j in range(i + 1, n + m):
+            jaccard = _jaccard_similarity(all_texts[i], all_texts[j])
             jaccard_by_pair[(i, j)] = jaccard
-            if jaccard < NEAR_DUPLICATE_JACCARD_THRESHOLD and _shares_grounding_terms(texts[i], texts[j]):
+            if jaccard < NEAR_DUPLICATE_JACCARD_THRESHOLD and _shares_grounding_terms(all_texts[i], all_texts[j]):
                 candidate_pairs.append((i, j))
 
     embedding_similarity = {}
     if candidate_pairs:
         try:
-            vectors = embeddings.embed_documents(texts)
+            vectors = embeddings.embed_documents(all_texts)
             for i, j in candidate_pairs:
                 embedding_similarity[(i, j)] = float(vectors[i] @ vectors[j])
         except embeddings.EmbeddingServiceBusyError:
             pass
 
+    def _is_duplicate_pair(i, j):
+        if jaccard_by_pair[(i, j)] >= NEAR_DUPLICATE_JACCARD_THRESHOLD:
+            return True
+        return embedding_similarity.get((i, j), 0.0) >= NEAR_DUPLICATE_EMBEDDING_THRESHOLD
+
     dropped_indices = set()
     for i in range(n):
         if i in dropped_indices:
             continue
+
+        for k in range(m):
+            if _is_duplicate_pair(i, n + k):
+                dropped_indices.add(i)
+                if drop_log is not None:
+                    drop_log.append("too similar to a question already used elsewhere in this paper")
+                break
+        if i in dropped_indices:
+            continue
+
         for j in range(i + 1, n):
             if j in dropped_indices:
                 continue
-            is_duplicate = jaccard_by_pair[(i, j)] >= NEAR_DUPLICATE_JACCARD_THRESHOLD
-            if not is_duplicate and embedding_similarity.get((i, j), 0.0) >= NEAR_DUPLICATE_EMBEDDING_THRESHOLD:
-                is_duplicate = True
-            if is_duplicate:
+            if _is_duplicate_pair(i, j):
                 dropped_indices.add(j)
                 if drop_log is not None:
                     drop_log.append("too similar to another question in this quiz")
@@ -1239,6 +1288,151 @@ def _filter_grounded(questions: list, slot_windows: list, drop_log: list = None)
             kept.append(q)
         elif drop_log is not None:
             drop_log.append("not grounded in the slot's document")
+    return kept
+
+
+# Fix round 5, item 1 (PART A): a dedicated verification pass over the
+# whole batch's answers/marking schemes against their own sources --
+# wrong device-inheritance-hierarchy/virtual-inheritance-placement/PCB-vs-
+# "Process Control Board" style errors slip past generation itself, since
+# the model that wrote the question and the model checking it are the
+# same call otherwise. ONE batched call per caller (never one per
+# question) covers every question it's given.
+ANSWER_KEY_CHECK_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "items": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "id": {"type": "integer"},
+                    "verdict": {
+                        "type": "string",
+                        "enum": ["ok", "wrong_answer", "circular", "unsupported", "mismatched"]
+                    },
+                    "reason": {"type": "string"},
+                    "corrected_answer": {"type": "string"},
+                    "corrected_marking_scheme": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "point": {"type": "string"},
+                                "marks": {"type": "integer"}
+                            },
+                            "required": ["point", "marks"]
+                        }
+                    }
+                },
+                "required": ["id", "verdict", "reason"]
+            }
+        }
+    },
+    "required": ["items"]
+}
+
+ANSWER_KEY_CHECK_INSTRUCTIONS = (
+    "For each numbered question below, check its answer/marking scheme "
+    "against the numbered source it names, and check the question's own "
+    "quality. Report exactly one verdict per question:\n"
+    "- \"ok\": the answer and marking scheme are correct, complete, and "
+    "technically accurate against that source (exact terms, correct code/"
+    "syntax, matches the source's own examples); the question is not "
+    "circular; the stem matches what the answer actually answers; and "
+    "every option/fact it relies on is actually covered in that source.\n"
+    "- \"wrong_answer\": the answer or marking scheme is incomplete or "
+    "technically wrong -- also return corrected_answer (and "
+    "corrected_marking_scheme if marks were given) with the fix.\n"
+    "- \"circular\": the answer just repeats/rephrases the question's own "
+    "stem instead of actually answering it.\n"
+    "- \"unsupported\": the question asks about a fact, term, or option "
+    "the named source never actually covers.\n"
+    "- \"mismatched\": the stem asks one thing but the answer/options "
+    "address something else.\n"
+    "Only \"wrong_answer\" needs corrected_answer/corrected_marking_scheme -- "
+    "leave them out for every other verdict."
+)
+
+
+def _build_answer_key_check_prompt(questions: list, top_pages) -> str:
+    numbered_sources = "\n\n".join(
+        f"[{idx}] {page.content}" for idx, (_, page) in enumerate(top_pages, start=1)
+    )
+    entries = []
+    for i, q in enumerate(questions, start=1):
+        lines = [f"{i}. (grounded in source [{q.get('source_index', '?')}]) {q['question']}"]
+        lines.append(f"Answer: {q.get('correctAnswer', '')}")
+        if q.get("options"):
+            lines.append(f"Options: {', '.join(q['options'])}")
+        if q.get("marking_scheme"):
+            scheme_text = "; ".join(
+                f"{p.get('point', '')} ({p.get('marks', 0)} marks)" for p in q["marking_scheme"]
+            )
+            lines.append(f"Marking scheme: {scheme_text}")
+        entries.append("\n".join(lines))
+    return (
+        f"{ANSWER_KEY_CHECK_INSTRUCTIONS}\n\nSources:\n{numbered_sources}\n\n"
+        "Questions:\n\n" + "\n\n".join(entries)
+    )
+
+
+def _check_answer_keys(questions: list, top_pages, drop_log: list = None) -> list:
+    """
+    ONE batched AI call verifies every question in `questions` against
+    `top_pages` (the same numbered sources they were generated/grounded
+    from). A "wrong_answer" verdict is fixed in place (correctAnswer, and
+    marking_scheme only if its marks still sum to the question's own
+    `marks`); "circular"/"unsupported"/"mismatched" drops the question
+    (logged to drop_log) so the caller's existing top-up mechanism refills
+    it, same as every other drop reason in this pipeline. Never raises --
+    a busy or malformed checker response just leaves every question
+    exactly as generated, unchecked.
+    """
+    if not questions:
+        return questions
+
+    try:
+        result = llm.generate_json(
+            _build_answer_key_check_prompt(questions, top_pages), schema=ANSWER_KEY_CHECK_SCHEMA
+        )
+    except llm.LLMUnavailableError:
+        return questions
+
+    if not isinstance(result, dict):
+        return questions
+    raw_items = result.get("items")
+    if not isinstance(raw_items, list):
+        return questions
+
+    by_position = {
+        entry["id"]: entry for entry in raw_items
+        if isinstance(entry, dict) and isinstance(entry.get("id"), int)
+    }
+
+    kept = []
+    for i, q in enumerate(questions, start=1):
+        entry = by_position.get(i)
+        verdict = entry.get("verdict") if entry else None
+
+        if verdict == "wrong_answer":
+            corrected_answer = entry.get("corrected_answer")
+            if isinstance(corrected_answer, str) and corrected_answer.strip():
+                q["correctAnswer"] = corrected_answer
+            corrected_scheme = entry.get("corrected_marking_scheme")
+            if isinstance(corrected_scheme, list) and corrected_scheme:
+                cleaned = [
+                    {"point": p.get("point", ""), "marks": p.get("marks", 0)}
+                    for p in corrected_scheme if isinstance(p, dict)
+                ]
+                if cleaned and (q.get("marks") is None or sum(p["marks"] for p in cleaned) == q["marks"]):
+                    q["marking_scheme"] = cleaned
+            kept.append(q)
+        elif verdict in ("circular", "unsupported", "mismatched"):
+            if drop_log is not None:
+                drop_log.append(f"answer-key check ({verdict}): {entry.get('reason') or verdict}")
+        else:
+            kept.append(q)
     return kept
 
 
@@ -3673,6 +3867,97 @@ def update_question(
     return _question_summary(db, question)
 
 
+# Fix round 5, item 2 (PART A): when a teacher edits an answer, the
+# marking scheme needs to change to match it too -- rather than making
+# them rewrite every point by hand, one explicit, teacher-initiated AI
+# call drafts a new scheme for the edited answer, which the teacher still
+# reviews/adjusts before saving (via the PATCH above). This is a one-off
+# user action, not an automatic per-question check, so it doesn't count
+# against the "no AI call per question" batching rule elsewhere.
+MARKING_SCHEME_SYNC_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "marking_scheme": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "point": {"type": "string"},
+                    "marks": {"type": "integer"}
+                },
+                "required": ["point", "marks"]
+            }
+        }
+    },
+    "required": ["marking_scheme"]
+}
+
+
+def _build_marking_scheme_sync_prompt(question: "Question", correct_answer: str, explanation: str | None) -> str:
+    explanation_block = f"\nExplanation/notes: {explanation}\n" if explanation else ""
+    return (
+        f"Write a marking scheme for this exam question's answer, worth EXACTLY "
+        f"{question.marks} marks in total.\n\n"
+        f"Question: {question.question}\n\nAnswer: {correct_answer}\n{explanation_block}\n"
+        "Return marking_scheme: a list of {point, marks} key points this exact "
+        f"answer covers, whose marks sum to EXACTLY {question.marks} (e.g. a 2-mark "
+        "answer needs 2 points worth 1 each, or 1 point worth 2)."
+    )
+
+
+def _clean_marking_scheme_sync_result(result, marks: int):
+    if not isinstance(result, dict):
+        return None
+    raw_scheme = result.get("marking_scheme")
+    if not isinstance(raw_scheme, list) or not raw_scheme:
+        return None
+    cleaned = []
+    for point in raw_scheme:
+        if not isinstance(point, dict):
+            continue
+        text, pts = point.get("point"), point.get("marks")
+        if isinstance(text, str) and text.strip() and isinstance(pts, int):
+            cleaned.append({"point": text.strip(), "marks": pts})
+    if not cleaned or sum(p["marks"] for p in cleaned) != marks:
+        return None
+    return cleaned
+
+
+class MarkingSchemeSyncRequest(BaseModel):
+    correct_answer: str
+    explanation: str | None = None
+
+
+@app.post("/questions/{question_id}/sync-marking-scheme")
+@limiter.limit("10/minute", key_func=_user_rate_limit_key)
+def sync_question_marking_scheme(
+    request: Request,
+    question_id: int,
+    payload: MarkingSchemeSyncRequest,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db)
+):
+    """Drafts a marking scheme matching `payload.correct_answer` -- never saved here; the teacher reviews/adjusts it and saves via PATCH /questions/{id} like any other edit."""
+    question = _get_owned_question_or_404(db, question_id, current_user.id)
+    if question.marks is None:
+        raise HTTPException(status_code=400, detail="This question has no marks to build a marking scheme for.")
+    if not payload.correct_answer.strip():
+        raise HTTPException(status_code=400, detail="correct_answer cannot be empty.")
+
+    prompt = _build_marking_scheme_sync_prompt(question, payload.correct_answer.strip(), payload.explanation)
+    try:
+        result = llm.generate_json(prompt, schema=MARKING_SCHEME_SYNC_SCHEMA)
+    except llm.LLMUnavailableError:
+        raise HTTPException(status_code=503, detail=AI_BUSY_DETAIL)
+
+    marking_scheme = _clean_marking_scheme_sync_result(result, question.marks)
+    if marking_scheme is None:
+        raise HTTPException(
+            status_code=422, detail="Couldn't build a marking scheme matching this answer. Try again."
+        )
+    return {"marking_scheme": marking_scheme}
+
+
 @app.delete("/questions/unused")
 def delete_unused_questions(
     current_user: User = Depends(get_current_user),
@@ -3840,10 +4125,13 @@ def _assign_source_windows(db: Session, book_id: int, num_slots: int, window_siz
     twice within one call. Shrinks each window automatically when a block
     has fewer than `window_size` pages. Returns exactly `num_slots`
     windows (empty list if the book has no indexed pages at all).
+    Front-matter chunks (title/agenda/contents pages) are excluded, so a
+    paper question is never written about the document itself (Fix round
+    5, item 3).
     """
     pages = (
         db.query(Page)
-        .filter(Page.book_id == book_id)
+        .filter(Page.book_id == book_id, Page.is_front_matter.is_(False))
         .order_by(Page.page_number, Page.chunk_number)
         .all()
     )
@@ -4121,6 +4409,10 @@ def _paper_detail(db: Session, paper_row: Paper) -> dict:
         "status": paper_row.status,
         "error": paper_row.error,
         "waiting_for_ai": paper_row.waiting_for_ai,
+        "wait_resume_at": paper_row.wait_resume_at.isoformat() if paper_row.wait_resume_at else None,
+        "generation_started_at": (
+            paper_row.generation_started_at.isoformat() if paper_row.generation_started_at else None
+        ),
         "progress_done": paper_row.progress_done,
         "progress_total": paper_row.progress_total,
         "warnings": json.loads(paper_row.warnings) if paper_row.warnings else [],
@@ -4479,6 +4771,10 @@ def get_paper_status(paper_id: int, current_user: User = Depends(get_current_use
         "status": paper_row.status,
         "error": paper_row.error,
         "waiting_for_ai": paper_row.waiting_for_ai,
+        "wait_resume_at": paper_row.wait_resume_at.isoformat() if paper_row.wait_resume_at else None,
+        "generation_started_at": (
+            paper_row.generation_started_at.isoformat() if paper_row.generation_started_at else None
+        ),
         "progress_done": paper_row.progress_done,
         "progress_total": paper_row.progress_total,
     }
@@ -4540,6 +4836,11 @@ def generate_paper_route(
     paper_row.status = "generating"
     paper_row.error = None
     paper_row.waiting_for_ai = False
+    paper_row.wait_resume_at = None
+    # Fix round 5, item 11: reset on every call (including a retry) so the
+    # UI's "about N min left" estimate paces itself from THIS run, not a
+    # stale run from minutes/hours ago.
+    paper_row.generation_started_at = datetime.now(dt_timezone.utc)
     db.commit()
 
     jobs.submit_paper_generation_job(paper_row.id)
@@ -4579,6 +4880,7 @@ def _make_patient_caller(db: Session, paper_row: Paper):
                 state["remaining"] -= this_wait
 
                 paper_row.waiting_for_ai = True
+                paper_row.wait_resume_at = datetime.now(dt_timezone.utc) + timedelta(seconds=this_wait)
                 db.commit()
                 logger.info(
                     "Paper %d generation: AI busy, waiting %.0fs (%.0fs of budget left)",
@@ -4586,6 +4888,7 @@ def _make_patient_caller(db: Session, paper_row: Paper):
                 )
                 time.sleep(this_wait)
                 paper_row.waiting_for_ai = False
+                paper_row.wait_resume_at = None
                 db.commit()
 
                 state["wait_seconds"] = min(state["wait_seconds"] * 2, _PAPER_BUSY_MAX_WAIT_SECONDS)
@@ -4623,7 +4926,7 @@ def _sync_slot_warning(warnings: list, slot: PaperQuestion, q: dict, intended_le
 
 def _generate_one_question_for_slot(
     topic: str, slot: PaperQuestion, window: "_SourceWindow", pattern: paper.Pattern,
-    recent_questions: list, drop_log: list
+    recent_questions: list, drop_log: list, already_used_texts: list = None
 ):
     """
     Writes ONE question for `slot`, grounded in `window` alone -- shared
@@ -4633,6 +4936,11 @@ def _generate_one_question_for_slot(
     Returns the cleaned question dict, or None if nothing usable survived
     (dropped reasons land in `drop_log` either way). Propagates
     llm.LLMUnavailableError; callers decide how to handle it.
+
+    `already_used_texts` (Fix round 5, item 5): other questions' texts
+    already placed elsewhere in the same paper -- dropped via the same
+    check _drop_near_duplicates uses for a whole generation batch, just
+    applied to this one candidate.
     """
     top_pages = [(1.0, window)]
     level_counts = {slot.bloom_level: 1}
@@ -4648,6 +4956,9 @@ def _generate_one_question_for_slot(
         questions, topic, top_pages, drop_log, recent_questions, marks_by_level, pattern.paper_kind
     )
     questions = _filter_grounded(questions, [(slot, window)], drop_log)
+    if already_used_texts and questions:
+        questions = _drop_near_duplicates(questions, drop_log, already_used_texts=already_used_texts)
+    questions = _check_answer_keys(questions, top_pages, drop_log)
     return questions[0] if questions else None
 
 
@@ -4711,6 +5022,26 @@ def generate_paper(db: Session, paper_row: Paper) -> None:
 
     topic = paper_row.subject or paper_row.title
 
+    # Fix round 5, item 5: a running list of every question already
+    # placed in THIS paper (seeded with slots a previous partial run
+    # already filled), so _drop_near_duplicates can catch a duplicate
+    # across groups, not just within the one group being generated right
+    # now -- extended as each group/slot below actually commits a question.
+    already_filled_ids = [s.question_id for s in slots if s.question_id is not None]
+    paper_question_texts = [
+        text for (text,) in (
+            db.query(Question.question).filter(Question.id.in_(already_filled_ids)).all()
+            if already_filled_ids else []
+        )
+    ]
+    # Fix round 5, item 5: counts, per book, how many slots stayed empty
+    # specifically because every candidate collided with a question
+    # already used elsewhere in the paper -- written to from BOTH the
+    # main per-group pass below and the widened-window retry pass further
+    # down, feeding the "only N distinct questions possible" warning at
+    # the very end instead of a generic per-slot one.
+    duplicate_drops_by_book = {}
+
     for (level, marks, _book_id), slot_windows in groups.items():
         top_pages = [(1.0, window) for _, window in slot_windows]
         level_counts = {level: len(slot_windows)}
@@ -4727,12 +5058,23 @@ def generate_paper(db: Session, paper_row: Paper) -> None:
         questions = _check_and_fix_bloom_levels(
             questions, topic, top_pages, drop_log, recent_questions, marks_by_level, pattern.paper_kind
         )
-        questions = _drop_near_duplicates(questions, drop_log)
+        questions = _drop_near_duplicates(questions, drop_log, already_used_texts=paper_question_texts)
         questions = _filter_grounded(questions, slot_windows, drop_log)
         questions, _ = _top_up_missing_levels(
             questions, topic, top_pages, level_counts, drop_log, recent_questions, marks_by_level, pattern.paper_kind
         )
         questions = _filter_grounded(questions, slot_windows, drop_log)
+        # Fix round 5, item 1: ONE batched call verifies/fixes this whole
+        # group's answers+marking schemes, after everything else has
+        # already settled the group's final question set -- never one AI
+        # call per question, and any question it drops (circular/
+        # unsupported/mismatched) just leaves its slot empty for the
+        # widened-window retry pass below (which runs this same check too).
+        questions = _check_answer_keys(questions, top_pages, drop_log)
+        # Fix round 5, item 5: extends the Round 4 Bank near-duplicate
+        # check (previously quiz-only) to paper-origin questions too.
+        duplicate_of_by_text = _mark_bank_duplicates(db, paper_row.user_id, questions)
+        paper_question_texts.extend(q["question"] for q in questions)
 
         if drop_log:
             reason_counts = Counter(drop_log)
@@ -4755,6 +5097,7 @@ def generate_paper(db: Session, paper_row: Paper) -> None:
             else:
                 leftovers.append(q)
 
+        group_had_duplicate_drop = any("too similar" in reason for reason in drop_log)
         for idx, (slot, window) in enumerate(slot_windows, start=1):
             q = by_source_index.pop(idx, None)
             if q is None and leftovers:
@@ -4762,6 +5105,8 @@ def generate_paper(db: Session, paper_row: Paper) -> None:
             if q is None:
                 warnings = _clear_slot_warnings(warnings, slot)
                 warnings.append(f"{_slot_label(slot)}: couldn't generate a question for this slot.")
+                if group_had_duplicate_drop:
+                    duplicate_drops_by_book[_book_id] = duplicate_drops_by_book.get(_book_id, 0) + 1
                 continue
 
             db_question = Question(
@@ -4779,6 +5124,7 @@ def generate_paper(db: Session, paper_row: Paper) -> None:
                 explanation=q["explanation"],
                 marks=q["marks"],
                 marking_scheme=json.dumps(q["marking_scheme"]),
+                duplicate_of_id=duplicate_of_by_text.get(q["question"]),
             )
             db.add(db_question)
             db.flush()
@@ -4804,7 +5150,8 @@ def generate_paper(db: Session, paper_row: Paper) -> None:
         recent_questions = _recent_question_texts(db, paper_row.user_id, topic)
 
         q = call_patiently(lambda: _generate_one_question_for_slot(
-            topic, slot, window, pattern, recent_questions, drop_log
+            topic, slot, window, pattern, recent_questions, drop_log,
+            already_used_texts=paper_question_texts
         ))
 
         if drop_log:
@@ -4816,8 +5163,11 @@ def generate_paper(db: Session, paper_row: Paper) -> None:
             )
 
         if q is None:
+            if any("too similar" in reason for reason in drop_log):
+                duplicate_drops_by_book[slot.book_id] = duplicate_drops_by_book.get(slot.book_id, 0) + 1
             continue
 
+        duplicate_of_by_text = _mark_bank_duplicates(db, paper_row.user_id, [q])
         db_question = Question(
             user_id=paper_row.user_id,
             book_id=window.book_id,
@@ -4833,15 +5183,39 @@ def generate_paper(db: Session, paper_row: Paper) -> None:
             explanation=q["explanation"],
             marks=q["marks"],
             marking_scheme=json.dumps(q["marking_scheme"]),
+            duplicate_of_id=duplicate_of_by_text.get(q["question"]),
         )
         db.add(db_question)
         db.flush()
         slot.question_id = db_question.id
+        paper_question_texts.append(q["question"])
         warnings = _sync_slot_warning(warnings, slot, q, slot.bloom_level)
 
         paper_row.progress_done = sum(1 for s in slots if s.question_id is not None)
         paper_row.warnings = json.dumps(warnings)
         db.commit()
+
+    # Fix round 5, item 5: a book that ran out of genuinely distinct
+    # content gets one clear, paper-level explanation instead of leaving
+    # the teacher to guess from several generic per-slot warnings.
+    if duplicate_drops_by_book:
+        book_names = {
+            book.id: book.name
+            for book in db.query(Book).filter(Book.id.in_(duplicate_drops_by_book.keys())).all()
+        }
+        for book_id, _dropped in duplicate_drops_by_book.items():
+            still_empty_for_book = sum(
+                1 for s in slots if s.book_id == book_id and s.question_id is None
+            )
+            if still_empty_for_book == 0:
+                continue
+            distinct_placed = sum(1 for s in slots if s.book_id == book_id and s.question_id is not None)
+            name = book_names.get(book_id, f"book {book_id}")
+            warnings.append(
+                f"'{name}': only {distinct_placed} distinct question(s) could be generated from this "
+                f"document -- {still_empty_for_book} slot(s) using it are still unfilled rather than "
+                "repeat a question already used elsewhere in this paper."
+            )
 
     paper_row.status = "ready"
     paper_row.warnings = json.dumps(warnings)
@@ -4902,6 +5276,20 @@ def swap_paper_slot(
     return _paper_detail(db, paper_row)
 
 
+def _slot_failure_detail(drop_log: list) -> str:
+    """
+    Fix round 5, item 10: turns _generate_one_question_for_slot's drop_log
+    into the actual reason a slot's regenerate attempt(s) failed, instead
+    of the old one-size-fits-all "Try again." -- so "Fix all problems" can
+    report WHY each still-flagged slot wasn't fixed (AI busy is already a
+    separate 503 before this is ever reached).
+    """
+    if not drop_log:
+        return "Couldn't write a question for this slot: no usable content was found in this part of the document."
+    reason, _ = Counter(drop_log).most_common(1)[0]
+    return f"Couldn't write a question for this slot: {reason}."
+
+
 @app.post("/papers/{paper_id}/slots/{slot_id}/regenerate")
 @limiter.limit("10/minute", key_func=_user_rate_limit_key)
 def regenerate_paper_slot(
@@ -4920,23 +5308,57 @@ def regenerate_paper_slot(
         raise HTTPException(status_code=400, detail="This slot has no book assigned.")
 
     pattern = _pattern_from_dict(json.loads(paper_row.pattern))
-    windows = _assign_source_windows(db, slot.book_id, 1)
+    # Widened to match generate_paper's own widened-window retry pass
+    # (main.py's "still_empty" loop) instead of the narrower default --
+    # a slot that reaches this endpoint already has nothing to lose from a
+    # bigger window, and a slot that was empty going in already failed once
+    # at the default size during the paper's own generation.
+    windows = _assign_source_windows(db, slot.book_id, 1, window_size=5)
     if not windows:
         raise HTTPException(status_code=400, detail="This slot's book has no indexed content to generate from.")
     window = windows[0]
 
     topic = paper_row.subject or paper_row.title
-    drop_log = []
     recent_questions = _recent_question_texts(db, current_user.id, topic)
+    # Fix round 5, item 5: every OTHER slot's question in this paper blocks
+    # a near-duplicate replacement here too, the same way generate_paper's
+    # own pipeline checks across groups -- excludes this slot's own
+    # (about to be replaced) question.
+    other_slot_question_ids = [
+        s.question_id for s in
+        db.query(PaperQuestion).filter(PaperQuestion.paper_id == paper_row.id).all()
+        if s.question_id is not None and s.id != slot.id
+    ]
+    already_used_texts = [
+        text for (text,) in (
+            db.query(Question.question).filter(Question.id.in_(other_slot_question_ids)).all()
+            if other_slot_question_ids else []
+        )
+    ]
 
-    try:
-        q = _generate_one_question_for_slot(topic, slot, window, pattern, recent_questions, drop_log)
-    except llm.LLMUnavailableError:
-        raise HTTPException(status_code=503, detail=AI_BUSY_DETAIL)
+    # Up to REGENERATE_SLOT_MAX_ATTEMPTS tries: the window is fixed, but
+    # Gemini's own sampling is not, so a dropped/invalid question on one
+    # attempt frequently passes on the very next -- exactly what a manual
+    # second click on the same slot was doing anyway.
+    q = None
+    drop_log = []
+    for _attempt in range(REGENERATE_SLOT_MAX_ATTEMPTS):
+        attempt_drop_log = []
+        try:
+            q = _generate_one_question_for_slot(
+                topic, slot, window, pattern, recent_questions, attempt_drop_log,
+                already_used_texts=already_used_texts
+            )
+        except llm.LLMUnavailableError:
+            raise HTTPException(status_code=503, detail=AI_BUSY_DETAIL)
+        drop_log.extend(attempt_drop_log)
+        if q is not None:
+            break
 
     if q is None:
-        raise HTTPException(status_code=422, detail="Couldn't write a question for this slot. Try again.")
+        raise HTTPException(status_code=422, detail=_slot_failure_detail(drop_log))
 
+    duplicate_of_by_text = _mark_bank_duplicates(db, current_user.id, [q])
     db_question = Question(
         user_id=current_user.id,
         book_id=window.book_id,
@@ -4952,6 +5374,7 @@ def regenerate_paper_slot(
         explanation=q["explanation"],
         marks=q["marks"],
         marking_scheme=json.dumps(q["marking_scheme"]),
+        duplicate_of_id=duplicate_of_by_text.get(q["question"]),
     )
     db.add(db_question)
     db.flush()

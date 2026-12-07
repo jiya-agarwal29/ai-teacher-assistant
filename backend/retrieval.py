@@ -63,7 +63,10 @@ def _build_embedding_matrix(db: Session, user_id: int, book_ids=None):
     """
     Shared by _ensure_cache (the whole-user cache) and retrieve()'s
     book-scoped path (Fix round 4, item 1): every ready page's embedding
-    for this user, optionally narrowed to `book_ids`.
+    for this user, optionally narrowed to `book_ids`. Front-matter chunks
+    (title/agenda/contents pages -- see document_parsers.looks_like_front_
+    matter) are excluded so a quiz question is never retrieved/written
+    about the document itself (Fix round 5, item 3).
     """
     vectors = []
     ids = []
@@ -74,7 +77,8 @@ def _build_embedding_matrix(db: Session, user_id: int, book_ids=None):
         Book.user_id == user_id,
         Book.status == "ready",
         Page.embedding.isnot(None),
-        Page.embedding_model == embeddings.active_model_name()
+        Page.embedding_model == embeddings.active_model_name(),
+        Page.is_front_matter.is_(False)
     )
     if book_ids is not None:
         query = query.filter(Book.id.in_(book_ids))

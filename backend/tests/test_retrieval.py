@@ -191,3 +191,32 @@ def test_retrieve_with_book_ids_does_not_poison_the_whole_user_cache(db_session)
     assert {page.book_id for _, page in unscoped} == {book_a.id, book_b.id}
 
     retrieval.invalidate_cache()
+
+
+# --- Fix round 5, item 3: a title/agenda/contents page must never be
+# retrieved as source content, in quiz generation or anywhere else. ---
+def test_retrieve_never_returns_a_front_matter_page(db_session):
+    retrieval.invalidate_cache()
+    user = User(username="front_matter_test_user", password="hashed")
+    db_session.add(user)
+    db_session.commit()
+    book = Book(name="book.txt", user_id=user.id, status="ready")
+    db_session.add(book)
+    db_session.commit()
+
+    active_model = embeddings.active_model_name()
+    agenda_page = Page(
+        book_id=book.id, page_number=1, chunk_number=1, content="## Agenda\n- Loops\n- Arrays",
+        embedding=json.dumps([1.0] + [0.0] * 7), embedding_model=active_model, is_front_matter=True
+    )
+    real_page = Page(
+        book_id=book.id, page_number=2, chunk_number=1, content="Actual teaching content about loops.",
+        embedding=json.dumps([1.0] + [0.0] * 7), embedding_model=active_model, is_front_matter=False
+    )
+    db_session.add_all([agenda_page, real_page])
+    db_session.commit()
+
+    results = retrieval.retrieve(db_session, user.id, "anything", top_k=5, apply_threshold=False)
+
+    assert [page.id for _, page in results] == [real_page.id]
+    retrieval.invalidate_cache()

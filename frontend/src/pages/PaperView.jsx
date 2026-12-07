@@ -23,6 +23,8 @@ import MarkdownRenderer from '../components/MarkdownRenderer';
 import BlueprintPanel from '../components/BlueprintPanel';
 import QuestionsToReview from '../components/QuestionsToReview';
 import PaperPlanPreview from '../components/PaperPlanPreview';
+import { buildFixAllSummary } from './paperFixAll';
+import { buildGeneratingStatusLine } from './paperProgress';
 
 const STATUS_POLL_INTERVAL_MS = 3000;
 
@@ -192,6 +194,8 @@ function QuestionSlot({ slot, option, paperId, teacherView, bloomLevelsByKey, on
   const [regenerating, setRegenerating] = useState(false);
   const [actionError, setActionError] = useState('');
   const [swapOpen, setSwapOpen] = useState(false);
+  const [syncingScheme, setSyncingScheme] = useState(false);
+  const [syncSchemeError, setSyncSchemeError] = useState('');
 
   const q = slot.question;
 
@@ -276,6 +280,24 @@ function QuestionSlot({ slot, option, paperId, teacherView, bloomLevelsByKey, on
       setSaveError(err.message || 'Could not save changes.');
     } finally {
       setSaving(false);
+    }
+  };
+
+  // Fix round 5, item 2: drafts a new marking scheme matching whatever
+  // answer is currently in the draft (not yet saved) -- the teacher still
+  // reviews/adjusts the result before Save, same as a manually typed one.
+  const handleSyncMarkingScheme = async () => {
+    setSyncingScheme(true);
+    setSyncSchemeError('');
+    try {
+      const { marking_scheme } = await api.questions.syncMarkingScheme(
+        q.question_id, draft.correct_answer, draft.explanation
+      );
+      setDraft((prev) => ({ ...prev, marking_scheme }));
+    } catch (err) {
+      setSyncSchemeError(err.message || 'Could not draft a marking scheme for this answer.');
+    } finally {
+      setSyncingScheme(false);
     }
   };
 
@@ -456,7 +478,19 @@ function QuestionSlot({ slot, option, paperId, teacherView, bloomLevelsByKey, on
           />
 
           <div className="space-y-1.5">
-            <span className="text-[10px] font-bold text-slate-400 dark:text-slate-500 uppercase tracking-wider">Marking scheme</span>
+            <div className="flex items-center justify-between">
+              <span className="text-[10px] font-bold text-slate-400 dark:text-slate-500 uppercase tracking-wider">Marking scheme</span>
+              <button
+                type="button"
+                onClick={handleSyncMarkingScheme}
+                disabled={syncingScheme || !draft.correct_answer?.trim()}
+                className="flex items-center gap-1 px-2 py-1 rounded-lg text-[9px] font-bold bg-violet-600/10 text-violet-600 dark:text-violet-400 hover:bg-violet-600/20 transition-colors disabled:opacity-50"
+              >
+                {syncingScheme ? <Loader2 size={10} className="animate-spin" /> : <RefreshCw size={10} />}
+                Update marking scheme from answer
+              </button>
+            </div>
+            {syncSchemeError && <p className="text-[10px] font-semibold text-rose-500">{syncSchemeError}</p>}
             {draft.marking_scheme.map((pt, idx) => (
               <div key={idx} className="flex items-center gap-2">
                 <input
@@ -614,6 +648,16 @@ export default function PaperView() {
   const [fixAllProgress, setFixAllProgress] = useState({ done: 0, total: 0 });
   const [fixAllError, setFixAllError] = useState('');
 
+  // Fix round 5, item 11: a 1s-ticking clock, only while actually
+  // generating, so the "resuming in Ns"/ETA line counts down smoothly
+  // between the 3s status polls instead of only updating on each poll.
+  const [now, setNow] = useState(() => new Date());
+  useEffect(() => {
+    if (paper?.status !== 'generating') return undefined;
+    const interval = setInterval(() => setNow(new Date()), 1000);
+    return () => clearInterval(interval);
+  }, [paper?.status]);
+
   const load = useCallback(async () => {
     try {
       const data = await api.papers.get(id);
@@ -711,17 +755,32 @@ export default function PaperView() {
     setFixAllProgress({ done: 0, total: problems.length });
     setFixingAll(true);
 
+    // Fix round 5, item 10: a slot that fails must NOT stop the rest from
+    // being tried -- every flagged slot gets its own attempt, and the
+    // final report says how many were fixed plus why each remaining one
+    // is still flagged (instead of "Stopped after 0 of N" on the very
+    // first failure).
+    let fixedCount = 0;
+    const failures = [];
+
     for (let i = 0; i < problems.length; i++) {
-      const fixer = fixersRef.current[problems[i].id];
+      const slot = problems[i];
+      const fixer = fixersRef.current[slot.id];
       try {
-        if (fixer) await fixer();
-        setFixAllProgress({ done: i + 1, total: problems.length });
+        if (fixer) {
+          await fixer();
+          fixedCount += 1;
+        } else {
+          failures.push({ slot, reason: 'This slot has no regenerate control available.' });
+        }
       } catch (err) {
-        setFixAllError(
-          `Stopped after ${i} of ${problems.length} -- ${err.message || 'a slot failed to regenerate.'}`
-        );
-        break;
+        failures.push({ slot, reason: err.message || 'a slot failed to regenerate.' });
       }
+      setFixAllProgress({ done: i + 1, total: problems.length });
+    }
+
+    if (failures.length > 0) {
+      setFixAllError(buildFixAllSummary(fixedCount, failures));
     }
 
     setFixingAll(false);
@@ -806,9 +865,7 @@ export default function PaperView() {
         <h1 className="text-xl font-extrabold tracking-tight text-slate-900 dark:text-white">{paper.title}</h1>
         <div className="w-14 h-14 border-4 border-violet-500 border-t-transparent rounded-full animate-spin mx-auto" />
         <p className="text-sm font-bold text-slate-700 dark:text-slate-200">
-          {paper.waiting_for_ai
-            ? 'Waiting for the AI service...'
-            : `Writing question ${paper.progress_done} of ${paper.progress_total}`}
+          {buildGeneratingStatusLine(paper, now)}
         </p>
         <div className="w-full max-w-sm mx-auto bg-slate-100 dark:bg-slate-800 h-2.5 rounded-full overflow-hidden">
           <div className="bg-violet-500 h-full transition-all duration-500" style={{ width: `${pct}%` }} />

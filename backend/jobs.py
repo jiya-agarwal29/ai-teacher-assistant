@@ -404,7 +404,8 @@ def _chunk_embed_and_save(db, book, book_id: int, page_records: list, filename: 
                 chunk_number=chunk_index + 1,
                 content=chunk_item["content"],
                 embedding=json.dumps(embedding.tolist()),
-                embedding_model=embedding_model
+                embedding_model=embedding_model,
+                is_front_matter=document_parsers.looks_like_front_matter(chunk_item["content"])
             ))
 
         book.pages_done = len(chunks)

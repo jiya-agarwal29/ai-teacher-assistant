@@ -65,6 +65,12 @@ class Page(Base):
     # pages whose embedding_model matches the currently active one.
     embedding_model = Column(String(100), nullable=True)
 
+    # True for a title/agenda/contents/objectives slide or a table-of-
+    # contents listing (see document_parsers.looks_like_front_matter) --
+    # kept out of quiz/paper generation entirely so a question is never
+    # written "about the document itself" (Fix round 5, item 3).
+    is_front_matter = Column(Boolean, nullable=False, server_default="false", default=False)
+
 
 class DocumentPage(Base):
     """
@@ -230,6 +236,16 @@ class Paper(Base):
     # stays "generating" throughout, this is just an extra flag the UI can
     # show ("waiting for AI service...") while progress isn't moving.
     waiting_for_ai = Column(Boolean, default=False, server_default=sa_false(), nullable=False)
+    # Fix round 5, item 11: when the current AI-busy wait (see
+    # _make_patient_caller) is expected to end -- lets the UI show "resuming
+    # in Ns" instead of just a static "waiting" message. Null whenever
+    # waiting_for_ai is False.
+    wait_resume_at = Column(DateTime(timezone=True), nullable=True)
+    # When the most recent POST /papers/{id}/generate call started (reset
+    # on every call, including a retry) -- lets the UI estimate "about N
+    # min left" from progress_done's pace so far, instead of just a bare
+    # progress count with no sense of how long is left.
+    generation_started_at = Column(DateTime(timezone=True), nullable=True)
 
     created_at = Column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc), nullable=False)
     updated_at = Column(
