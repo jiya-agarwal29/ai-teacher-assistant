@@ -3,6 +3,7 @@ import { Link, useNavigate } from 'react-router-dom';
 import { Plus, Trash2, AlertCircle, ClipboardList, Loader2 } from 'lucide-react';
 import { api } from '../services/api';
 import PaperStatusBadge from '../components/PaperStatusBadge';
+import { formatDate } from '../utils/formatDate';
 
 const STATUS_POLL_INTERVAL_MS = 3000;
 
@@ -127,7 +128,7 @@ export default function PaperList() {
                     {p.title}
                   </h3>
                   <span className="text-[9px] font-semibold text-slate-400 dark:text-slate-500">
-                    {p.total_marks} marks · {p.created_at ? new Date(p.created_at).toLocaleDateString() : ''}
+                    {p.total_marks} marks · {formatDate(p.created_at)}
                   </span>
                 </div>
               </Link>

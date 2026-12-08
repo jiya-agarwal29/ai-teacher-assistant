@@ -2,6 +2,7 @@ import { useState, useEffect, useCallback, useRef } from 'react';
 import { useParams, useNavigate, Link } from 'react-router-dom';
 import { api } from '../services/api';
 import DocumentStatusBadge from '../components/DocumentStatusBadge';
+import { formatDateTime } from '../utils/formatDate';
 import {
   ArrowLeft,
   Download,
@@ -196,7 +197,7 @@ export default function DocumentView() {
           <div className="flex items-center gap-3 text-[10px] text-slate-400 dark:text-slate-500 font-semibold mt-1 flex-wrap">
             <span className="flex items-center gap-1">
               <Calendar size={11} />
-              {book.created_at ? new Date(book.created_at).toLocaleString() : 'Unknown date'}
+              {book.created_at ? formatDateTime(book.created_at) : 'Unknown date'}
             </span>
             {book.source_type && (
               <span className="flex items-center gap-1">

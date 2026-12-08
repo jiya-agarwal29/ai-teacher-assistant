@@ -18,6 +18,7 @@ import { api } from '../services/api';
 import { formatDuration } from '../hooks/useActiveTime';
 import useBloomLevels from '../hooks/useBloomLevels';
 import { getBloomColor } from '../utils/bloomColors';
+import { formatDateShort, formatWeekday } from '../utils/formatDate';
 
 const RANGE_OPTIONS = [7, 30, 90];
 
@@ -26,11 +27,7 @@ function pct(n) {
 }
 
 function formatAttemptDate(iso) {
-  try {
-    return new Date(iso).toLocaleDateString(undefined, { month: 'short', day: 'numeric' });
-  } catch {
-    return '';
-  }
+  return formatDateShort(iso);
 }
 
 // Only every Nth x-axis label is shown once the range gets wide enough
@@ -42,19 +39,11 @@ function labelStride(pointCount) {
 }
 
 function weekdayLabel(dateStr) {
-  try {
-    return new Date(`${dateStr}T00:00:00`).toLocaleDateString(undefined, { weekday: 'short' });
-  } catch {
-    return dateStr;
-  }
+  return dateStr ? formatWeekday(`${dateStr}T00:00:00`) || dateStr : dateStr;
 }
 
 function monthDayLabel(dateStr) {
-  try {
-    return new Date(`${dateStr}T00:00:00`).toLocaleDateString(undefined, { month: 'short', day: 'numeric' });
-  } catch {
-    return dateStr;
-  }
+  return dateStr ? formatDateShort(`${dateStr}T00:00:00`) || dateStr : dateStr;
 }
 
 function AnalyticsSkeleton() {

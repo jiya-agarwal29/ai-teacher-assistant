@@ -23,6 +23,23 @@ _TEST_S3_SETTING_NAMES = [
 ]
 
 
+def _real_s3_tests_opted_in() -> bool:
+    """Fix round 7, item 0: see test_api.py's identical helper for why."""
+    return os.getenv("RUN_REAL_S3_TESTS") == "1"
+
+
+def test_real_s3_tests_opted_in_is_false_by_default(monkeypatch):
+    monkeypatch.delenv("RUN_REAL_S3_TESTS", raising=False)
+    assert _real_s3_tests_opted_in() is False
+
+
+def test_real_s3_tests_opted_in_true_only_for_the_exact_flag_value(monkeypatch):
+    monkeypatch.setenv("RUN_REAL_S3_TESTS", "1")
+    assert _real_s3_tests_opted_in() is True
+    monkeypatch.setenv("RUN_REAL_S3_TESTS", "true")
+    assert _real_s3_tests_opted_in() is False
+
+
 def real_s3_settings():
     """
     Reads TEST_S3_* the same way test_api.py reads TEST_DATABASE_URL -- a
@@ -191,11 +208,21 @@ def test_local_storage_new_keys_map_onto_the_existing_uploads_layout(tmp_path):
 
 def test_real_s3_save_exists_read_delete_prefix_round_trip():
     """
-    Phase 7B item 5: if a real (ideally dedicated test-only) S3-compatible
-    bucket is configured via TEST_S3_* in backend/.env, run a small real
-    round trip against it instead of just the moto fake, then clean up
-    everything this test created. Skipped (not failed) if not configured.
+    Phase 7B item 5: if RUN_REAL_S3_TESTS=1 and a real (ideally dedicated
+    test-only) S3-compatible bucket is configured via TEST_S3_* in
+    backend/.env, run a small real round trip against it instead of just
+    the moto fake, then clean up everything this test created. Skipped
+    (not failed) if not opted into or not configured.
+
+    Fix round 7, item 0: gated behind the explicit RUN_REAL_S3_TESTS=1
+    opt-in (a real env var, not read from backend/.env) so this never
+    runs just because TEST_S3_* happens to be configured -- the random
+    "phase7b-real-s3-check/<uuid>/" prefix below already means this can
+    never touch a real users/<id>/... path either way.
     """
+    if not _real_s3_tests_opted_in():
+        pytest.skip("RUN_REAL_S3_TESTS=1 not set -- skipping the real S3 round-trip check.")
+
     settings = real_s3_settings()
     if settings is None:
         pytest.skip(

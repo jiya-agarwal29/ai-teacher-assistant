@@ -114,6 +114,26 @@ function formatErrorDetail(detail, fallback) {
   return fallback;
 }
 
+/**
+ * Fix round 7, item 3: one shared mapping so every endpoint's 429/500/502/
+ * 503 reads the same plain-English way everywhere in the app, instead of
+ * whatever that endpoint's own response body happened to contain (or
+ * didn't) -- e.g. /login and /register's 429 keeps slowapi's own default
+ * {"error": "..."} body (see backend/main.py's rate_limit_handler), which
+ * has no "detail" key at all, so it used to fall all the way through to
+ * the raw "Request failed with status 429" fallback text.
+ */
+const FRIENDLY_STATUS_MESSAGES = {
+  429: 'Too many attempts. Please wait a minute and try again.',
+  500: 'Something went wrong on our end. Please try again in a moment.',
+  502: 'The server is temporarily unavailable. Please try again in a moment.',
+  503: 'The service is temporarily unavailable. Please try again in a moment.',
+};
+
+function friendlyMessageForStatus(status, fallback) {
+  return FRIENDLY_STATUS_MESSAGES[status] || fallback;
+}
+
 async function request(endpoint, options = {}) {
   // Any API call counts as user activity for AuthProvider's idle-aware
   // session handling (see utils/activity.js) -- a logged-in user making
@@ -178,9 +198,10 @@ async function request(endpoint, options = {}) {
     data = await response.json();
   } catch (jsonErr) {
     if (!response.ok) {
-      throw Object.assign(new Error(`Request failed with status ${response.status}`, { cause: jsonErr }), {
-        status: response.status
-      });
+      throw Object.assign(
+        new Error(friendlyMessageForStatus(response.status, `Request failed with status ${response.status}`), { cause: jsonErr }),
+        { status: response.status }
+      );
     }
     throw new Error('Failed to parse server response.', { cause: jsonErr });
   }
@@ -188,9 +209,14 @@ async function request(endpoint, options = {}) {
   if (!response.ok) {
     // `status` lets a caller branch on a specific code (e.g. 409 "already
     // done") without parsing the message text -- see analyticsImport.js.
-    throw Object.assign(new Error(formatErrorDetail(data.detail, `Request failed with status ${response.status}`)), {
-      status: response.status
-    });
+    // A 429/500/502/503 always gets the same shared friendly wording
+    // (see FRIENDLY_STATUS_MESSAGES above) regardless of what that
+    // endpoint's own response body says; any other status keeps using
+    // whatever specific detail the backend actually sent.
+    const message = friendlyMessageForStatus(
+      response.status, formatErrorDetail(data.detail, `Request failed with status ${response.status}`)
+    );
+    throw Object.assign(new Error(message), { status: response.status });
   }
 
   return data;
@@ -332,7 +358,7 @@ export const api = {
             } catch {
               // Response body wasn't JSON — keep the default errorMsg above.
             }
-            reject(new Error(errorMsg));
+            reject(Object.assign(new Error(friendlyMessageForStatus(xhr.status, errorMsg)), { status: xhr.status }));
           }
         };
 
@@ -378,7 +404,7 @@ export const api = {
         } catch {
           // Response body wasn't JSON — keep the default detail above.
         }
-        throw new Error(detail);
+        throw Object.assign(new Error(friendlyMessageForStatus(response.status, detail)), { status: response.status });
       }
       const contentType = response.headers.get('content-type') || 'application/octet-stream';
       const disposition = response.headers.get('content-disposition') || '';
@@ -420,7 +446,7 @@ export const api = {
           } catch {
             // Response body wasn't JSON — keep the default detail above.
           }
-          throw new Error(detail);
+          throw Object.assign(new Error(friendlyMessageForStatus(response.status, detail)), { status: response.status });
         }
         const blob = await response.blob();
         return URL.createObjectURL(blob);
@@ -814,7 +840,7 @@ export const api = {
         } catch {
           // Response body wasn't JSON -- keep the default detail above.
         }
-        throw new Error(detail);
+        throw Object.assign(new Error(friendlyMessageForStatus(response.status, detail)), { status: response.status });
       }
 
       const blob = await response.blob();

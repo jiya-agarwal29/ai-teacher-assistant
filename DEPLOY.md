@@ -315,8 +315,9 @@ streams live output as requests come in. A few things worth knowing:
   exception — the user who made that request only ever sees a generic
   "Internal server error", so the logs are the only place to see what
   actually went wrong.
-- `GET /health` (used by Render's own health check, and safe to open
-  yourself in a browser) reports whether the database is reachable, which
+- `GET /health` (safe to open yourself in a browser -- Render's own health
+  check uses `/ping` instead, see `render.yaml` and "Set up an uptime
+  monitor" above) reports whether the database is reachable, which
   storage backend and AI provider are active, and nothing secret — a quick
   first thing to check if the app seems down.
 

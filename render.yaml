@@ -24,7 +24,11 @@ services:
     # section and main._client_ip -- replaces both).
     dockerfilePath: ./backend/Dockerfile
     dockerContext: ./backend
-    healthCheckPath: /health
+    # Fix round 7, item 5: /health runs a real SELECT 1 (see main.py's
+    # health_check docstring) -- Render's own scheduled health-check
+    # polling was the thing keeping a paused-when-idle Neon branch awake.
+    # /ping deliberately touches neither the database nor storage.
+    healthCheckPath: /ping
     # Deploys are triggered by CI/CD (.github/workflows/deploy.yml) hitting
     # this service's deploy hook after tests pass on main, not by Render
     # noticing a new commit on its own.

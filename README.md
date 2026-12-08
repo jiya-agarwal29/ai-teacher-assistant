@@ -466,7 +466,7 @@ Render's edge terminates TLS and forwards every request through its own proxy, s
 
 ### GET /health
 
-Reports `database_reachable` (a live `SELECT 1`, not just "did the app start"), `storage_backend`, and `embedding_provider`/`llm` — never a secret, key, or connection string. Point your host's health check (Render's `healthCheckPath`, see `render.yaml`) at this.
+Reports `database_reachable` (a live `SELECT 1`, not just "did the app start"), `storage_backend`, and `embedding_provider`/`llm` — never a secret, key, or connection string. Safe to open yourself for a quick diagnostic check, but **don't** point an automated health check or uptime monitor at this — see DEPLOY.md's "Set up an uptime monitor" for why. Render's own `healthCheckPath` (`render.yaml`) points at `GET /ping` instead, which deliberately makes no database or storage call.
 
 ### Pausing (Supabase free tier)
 

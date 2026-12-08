@@ -18,7 +18,14 @@ export default function PageLayout({ darkMode, setDarkMode }) {
   } = useAuth();
 
   return (
-    <div className="flex h-screen w-screen overflow-hidden bg-cyan-100 dark:bg-slate-950 text-slate-700 dark:text-slate-300 theme-transition print:h-auto print:w-auto print:overflow-visible print:bg-white">
+    // Fix round 7, item 1: rows on desktop (sidebar beside content), but
+    // STACKED on mobile -- without flex-col here, the mobile header bar
+    // below (a normal in-flow block, not position:fixed) sat BESIDE the
+    // main content as a flex row sibling instead of above it, shrinking
+    // to its own small content width (~45% of the screen) and squeezing
+    // every page's content into the leftover sliver, which is what
+    // forced the sideways scroll on every page.
+    <div className="flex flex-col md:flex-row h-screen w-screen overflow-hidden bg-cyan-100 dark:bg-slate-950 text-slate-700 dark:text-slate-300 theme-transition print:h-auto print:w-auto print:overflow-visible print:bg-white">
       {/* Animated Glowing background -- never printed */}
       <div className="print:hidden">
         <AnimatedBackground />

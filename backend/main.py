@@ -1637,6 +1637,19 @@ def read_root(request: Request):
     }
 
 
+@app.get("/favicon.ico", include_in_schema=False)
+def favicon():
+    """
+    Fix round 7, item 5: a browser visiting this API's own bare URL (e.g.
+    while checking it's up) automatically requests this regardless of any
+    HTML -- there is none here, this is a JSON API -- which otherwise
+    just 404s on every single visit. A real icon would be pointless (no
+    browser chrome ever shows it for a JSON response); 204 No Content
+    just stops the 404 noise.
+    """
+    return Response(status_code=204)
+
+
 # -----------------------------
 # PING (uptime monitor)
 # -----------------------------

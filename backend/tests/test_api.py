@@ -13,6 +13,7 @@ import json
 import os
 import re
 import shutil
+import uuid
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -250,6 +251,13 @@ def test_root_head_returns_200_with_no_body(client):
     """Same HEAD-vs-GET gap as /ping above, for the root route Render's own probe hits."""
     res = client.head("/")
     assert res.status_code == 200, res.text
+    assert res.content == b""
+
+
+def test_favicon_is_not_a_404(client):
+    """Fix round 7, item 5: a browser visiting this JSON API's bare URL always auto-requests this."""
+    res = client.get("/favicon.ico")
+    assert res.status_code == 204
     assert res.content == b""
 
 
@@ -2549,13 +2557,77 @@ def _real_s3_settings():
     return values if all(values.values()) else None
 
 
+def _real_s3_tests_opted_in() -> bool:
+    """
+    Fix round 7, item 0: the real-S3 round trip below must never run just
+    because TEST_S3_* happens to be configured -- only this EXACT real
+    env var (never read from backend/.env, so it can't become a standing
+    "on" switch after one edit) opts a given test invocation in.
+    """
+    return os.getenv("RUN_REAL_S3_TESTS") == "1"
+
+
+def _make_throwaway_book_key_prefix(token: str, real_book_key_prefix):
+    """
+    Wraps main._book_key_prefix so every key a real-S3 test touches falls
+    under a random "pytest-tmp/<token>/" prefix instead of the real
+    "users/<id>/books/<id>/" shape a genuine user's files live at --
+    structurally impossible to land on a real user's path even if
+    TEST_S3_BUCKET is ever the same bucket as production.
+    """
+    def wrapped(user_id, book_id):
+        return f"pytest-tmp/{token}/{real_book_key_prefix(user_id, book_id)}"
+    return wrapped
+
+
+def test_real_s3_tests_opted_in_is_false_by_default(monkeypatch):
+    monkeypatch.delenv("RUN_REAL_S3_TESTS", raising=False)
+    assert _real_s3_tests_opted_in() is False
+
+
+def test_real_s3_tests_opted_in_true_only_for_the_exact_flag_value(monkeypatch):
+    monkeypatch.setenv("RUN_REAL_S3_TESTS", "1")
+    assert _real_s3_tests_opted_in() is True
+
+    # Any other truthy-looking value does NOT opt in -- deliberately
+    # strict so a typo ("true", "yes") can't silently turn this on.
+    monkeypatch.setenv("RUN_REAL_S3_TESTS", "true")
+    assert _real_s3_tests_opted_in() is False
+
+
+def test_throwaway_book_key_prefix_never_looks_like_a_real_user_path():
+    wrapped = _make_throwaway_book_key_prefix("tok123", main._book_key_prefix)
+    assert wrapped(5, 9) == "pytest-tmp/tok123/users/5/books/9/"
+    assert wrapped(5, 9).startswith("pytest-tmp/")
+
+
 @pytest.fixture
 def real_s3_storage_backend(monkeypatch):
     """
     Like s3_storage_backend above, but against a real (ideally dedicated
     test-only) S3-compatible bucket via TEST_S3_* in backend/.env, instead
-    of the moto fake -- skips (doesn't fail) if those aren't fully set.
+    of the moto fake.
+
+    Fix round 7, item 0: this used to run automatically whenever TEST_S3_*
+    happened to be configured, going through the real app's own
+    users/<id>/books/<id>/ upload+delete flow -- the test DB's own
+    autoincrement ids have no relationship to production's, so a
+    collision (test book id 1 landing on the SAME path as a real user's
+    book id 1) would read AND DELETE that real file, if TEST_S3_BUCKET
+    ever pointed at the same bucket as production. Now:
+      1. Skipped by default -- only runs with the explicit opt-in
+         RUN_REAL_S3_TESTS=1 (a real env var, deliberately not read from
+         backend/.env, so it's a per-invocation choice, not a standing
+         setting that quietly keeps running every time after one edit).
+      2. main._book_key_prefix is patched so every key the test below
+         touches falls under a random throwaway "pytest-tmp/<token>/"
+         prefix instead of the real "users/<id>/books/<id>/" shape --
+         structurally impossible to land on a real user's path, even if
+         the bucket is ever shared with production.
     """
+    if not _real_s3_tests_opted_in():
+        pytest.skip("RUN_REAL_S3_TESTS=1 not set -- skipping the real S3 round-trip check.")
+
     settings = _real_s3_settings()
     if settings is None:
         pytest.skip("TEST_S3_* not fully set in backend/.env -- skipping the real S3 round-trip check.")
@@ -2568,6 +2640,11 @@ def real_s3_storage_backend(monkeypatch):
         secret_access_key=settings["TEST_S3_SECRET_ACCESS_KEY"],
     )
     monkeypatch.setattr(storage, "storage", real_s3)
+
+    monkeypatch.setattr(
+        main, "_book_key_prefix",
+        _make_throwaway_book_key_prefix(uuid.uuid4().hex, main._book_key_prefix)
+    )
     yield real_s3
 
 
@@ -2670,11 +2747,11 @@ def test_ocr_page_image_rotate_and_owner_check_on_s3_backend(client, s3_storage_
 
 def test_upload_file_delete_round_trip_on_real_s3_bucket(client, real_s3_storage_backend):
     """
-    Phase 7B item 5: if TEST_S3_* is fully set in backend/.env, run one
-    real upload -> GET /books/{id}/file -> delete through the actual API
-    against that bucket (not just moto), and confirm delete_prefix really
-    removed everything this test created. Skipped (not failed) otherwise
-    -- see real_s3_storage_backend above.
+    Phase 7B item 5: if RUN_REAL_S3_TESTS=1 and TEST_S3_* is fully set in
+    backend/.env, run one real upload -> GET /books/{id}/file -> delete
+    through the actual API against that bucket (not just moto), and
+    confirm delete_prefix really removed everything this test created.
+    Skipped (not failed) otherwise -- see real_s3_storage_backend above.
     """
     username, headers = _fresh_phase6a_user(client)
 
@@ -2686,7 +2763,13 @@ def test_upload_file_delete_round_trip_on_real_s3_bucket(client, real_s3_storage
     assert res.status_code == 202, res.text
     book_id = res.json()["book_id"]
     assert res.json()["status"] == "ready"
-    prefix = f"users/{_user_id(username)}/books/{book_id}/"
+    # Fix round 7, item 0: main._book_key_prefix is patched (see
+    # real_s3_storage_backend) to a throwaway "pytest-tmp/<token>/"
+    # prefix -- read back through the same (patched) function rather
+    # than reconstructed by hand, so this test can never silently drift
+    # back to the real users/<id>/books/<id>/ shape.
+    prefix = main._book_key_prefix(_user_id(username), book_id)
+    assert prefix.startswith("pytest-tmp/")
 
     try:
         file_res = client.get(f"/books/{book_id}/file", headers=headers)
