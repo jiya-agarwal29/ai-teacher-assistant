@@ -225,6 +225,16 @@ class Paper(Base):
     title = Column(Text, nullable=False)
     subject = Column(Text, nullable=True)
 
+    # Fix round 6, item 4: all optional, printed in the Word header only
+    # when filled in -- a free-text letterhead name, the subject's own
+    # course code (e.g. "CS301", printed as "Networks (CS301)"), the exam
+    # date, and the class/division sitting it. Free text throughout (no
+    # app-level format check) since these vary by institution.
+    subject_code = Column(Text, nullable=True)
+    exam_date = Column(Text, nullable=True)
+    class_division = Column(Text, nullable=True)
+    institution = Column(Text, nullable=True)
+
     pattern = Column(Text, nullable=False)        # JSON: the Pattern used (preset or custom)
     bloom_targets = Column(Text, nullable=False)   # JSON: {level: percent}
     book_ids = Column(Text, nullable=False)        # JSON: [book_id, ...] -- the units, in order

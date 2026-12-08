@@ -372,18 +372,48 @@ def test_plan_mcq_30_mcq_friendly_uses_only_mcq():
         assert entry["allowed_types"] == ["mcq"]
 
 
-def test_plan_mcq_30_mcq_friendly_impossible_analyze_target_warns_not_crashes():
+def test_plan_mcq_30_mcq_friendly_analyze_target_is_now_reachable():
+    # Fix round 6, item 6: Analyze used to be unreachable on ANY MCQ
+    # paper, no matter the preset -- every mcq_30 slot is 1 mark (the
+    # "low" band), and levels_allowed_for_marks() excluded Analyze from
+    # that band outright, before the type check even got a say (even
+    # though bloom.py's own Analyze question_types already includes
+    # "mcq"). mcq_friendly's own 15% Analyze target used to warn
+    # "can't be met" on literally every MCQ paper that used it. A
+    # well-written single-best-answer MCQ CAN genuinely test analysis
+    # (e.g. "which option best explains why X causes Y"), so
+    # levels_allowed_for_marks() now allows Analyze at the low band
+    # specifically for paper_kind == "mcq" -- Evaluate/Create stay
+    # impossible (bloom.py's question_types for both never include
+    # "mcq" at all, regardless of marks band).
     pattern = paper.PRESET_PATTERNS["mcq_30"]
-    # mcq_friendly asks for 15% Analyze, but every mcq_30 slot is 1 mark
-    # (the "low" band), which never allows Analyze regardless of paper_kind.
     result = paper.plan_paper(pattern, paper.BLOOM_PRESETS["mcq_friendly"], [{"id": "u1", "weight": 1}])
-    assert any("Analyze" in w and "can't be met" in w for w in result["warnings"])
-    assert result["blueprint_planned"]["by_level"]["analyze"] == 0
+    assert not any("can't be met" in w for w in result["warnings"])
+    assert result["blueprint_planned"]["by_level"]["analyze"] > 0
     assert result["blueprint_planned"]["by_level"]["evaluate"] == 0
     assert result["blueprint_planned"]["by_level"]["create"] == 0
-    # The rest of the plan is still perfectly usable.
     assert len(result["plan"]) == 30
     assert sum(result["blueprint_planned"]["by_level"].values()) == paper.marks_on_paper(pattern)
+
+
+def test_plan_mcq_30_balanced_preset_still_warns_for_evaluate_and_create():
+    # The "balanced" preset is the one that should still warn (its own
+    # non-zero Evaluate/Create targets are genuinely impossible on any
+    # MCQ paper) -- confirms the item 6 fix is narrowly scoped to
+    # Analyze, not a blanket "MCQ papers never warn" change.
+    pattern = paper.PRESET_PATTERNS["mcq_30"]
+    result = paper.plan_paper(pattern, paper.BLOOM_PRESETS["balanced"], [{"id": "u1", "weight": 1}])
+    assert any("Evaluate" in w and "can't be met" in w for w in result["warnings"])
+    assert any("Create" in w and "can't be met" in w for w in result["warnings"])
+    assert not any("Analyze" in w and "can't be met" in w for w in result["warnings"])
+
+
+def test_levels_allowed_for_marks_mcq_adds_analyze_at_low_band():
+    assert "analyze" not in paper.levels_allowed_for_marks(2, "written")
+    assert "analyze" in paper.levels_allowed_for_marks(2, "mcq")
+    # Unaffected at higher bands, where analyze was already allowed.
+    assert paper.levels_allowed_for_marks(5, "mcq") == paper.levels_allowed_for_marks(5, "written")
+    assert paper.levels_allowed_for_marks(8, "mcq") == paper.levels_allowed_for_marks(8, "written")
 
 
 # -----------------------------

@@ -712,7 +712,15 @@ PATTERN_IMPORT_SCHEMA = {
                     "number": {"type": "string"},
                     "option": {"type": "string"},
                     "text": {"type": "string"},
-                    "marks": {"type": "integer"}
+                    "marks": {"type": "integer"},
+                    # Fix round 6, item 7: a printed "BT"/"Bloom's Level"
+                    # column, read directly instead of re-classified.
+                    "bloom_level_hint": {"type": "string", "enum": bloom.level_keys()},
+                    # Fix round 6, item 9: a printed "Unit"/"CO" column,
+                    # kept as-is (never guessed) for the custom layout
+                    # editor and the eventual paper's unit balancing.
+                    "unit_hint": {"type": "string"},
+                    "co_hint": {"type": "string"}
                 },
                 "required": ["section", "number", "text", "marks"]
             }
@@ -4243,27 +4251,15 @@ class _SourceWindow:
         self.page_number = pages[0].page_number
 
 
-def _assign_source_windows(db: Session, book_id: int, num_slots: int, window_size: int = 3) -> list:
+def _windows_from_pages(pages: list, num_slots: int, window_size: int) -> list:
     """
-    Splits a book's Page rows (ordered by page_number, chunk_number) into
-    `num_slots` non-overlapping contiguous blocks spread evenly through the
-    whole document, and wraps each in a _SourceWindow of up to
-    `window_size` pages -- so a paper's questions are grounded across the
-    WHOLE document instead of just the most topically-relevant chunks
-    (unlike plain quiz generation's retrieve()), and no chunk is used
-    twice within one call. Shrinks each window automatically when a block
-    has fewer than `window_size` pages. Returns exactly `num_slots`
-    windows (empty list if the book has no indexed pages at all).
-    Front-matter chunks (title/agenda/contents pages) are excluded, so a
-    paper question is never written about the document itself (Fix round
-    5, item 3).
+    Splits one already-ordered list of Page rows into `num_slots` non-
+    overlapping contiguous blocks spread evenly through it, each wrapped
+    in a _SourceWindow of up to `window_size` pages. Shrinks each window
+    automatically when a block has fewer than `window_size` pages, and
+    reuses pages (a 1-page window) rather than returning fewer than
+    `num_slots` windows when `pages` is shorter than `num_slots`.
     """
-    pages = (
-        db.query(Page)
-        .filter(Page.book_id == book_id, Page.is_front_matter.is_(False))
-        .order_by(Page.page_number, Page.chunk_number)
-        .all()
-    )
     if not pages or num_slots <= 0:
         return []
 
@@ -4286,6 +4282,64 @@ def _assign_source_windows(db: Session, book_id: int, num_slots: int, window_siz
 
         windows.append(_SourceWindow(block))
 
+    return windows
+
+
+def _group_pages_by_unit(pages: list) -> dict:
+    """
+    Groups already-ordered pages by their detected `unit_label` (e.g.
+    "unit 2"), preserving the order each label first appears in. Pages
+    with no detected unit (unit_label is None -- a document with no
+    "Unit N"/"Chapter N"/"Module N" headings at all, or a book's very
+    first pages before its first heading) share the `None` key.
+    """
+    groups = {}
+    for p in pages:
+        groups.setdefault(p.unit_label, []).append(p)
+    return groups
+
+
+def _assign_source_windows(db: Session, book_id: int, num_slots: int, window_size: int = 3) -> list:
+    """
+    Picks `num_slots` _SourceWindow's worth of a book's Page rows (ordered
+    by page_number, chunk_number) -- so a paper's questions are grounded
+    across the WHOLE document instead of just the most topically-relevant
+    chunks (unlike plain quiz generation's retrieve()), and no chunk is
+    used twice within one call. Returns exactly `num_slots` windows (empty
+    list if the book has no indexed pages at all). Front-matter chunks
+    (title/agenda/contents pages) are excluded, so a paper question is
+    never written about the document itself (Fix round 5, item 3).
+
+    Fix round 6, item 9: when the book has more than one detected
+    syllabus unit (Page.unit_label), slots are spread ROUND-ROBIN across
+    those units instead of purely by page position -- a position-only
+    split gives whichever unit happens to have more raw pages more
+    windows (and so, more questions) even when every unit should count
+    equally in a "balanced" paper. A book with no detected units at all
+    (or only one) falls back to the plain position-based split exactly as
+    before.
+    """
+    pages = (
+        db.query(Page)
+        .filter(Page.book_id == book_id, Page.is_front_matter.is_(False))
+        .order_by(Page.page_number, Page.chunk_number)
+        .all()
+    )
+    if not pages or num_slots <= 0:
+        return []
+
+    units = _group_pages_by_unit(pages)
+    if len(units) <= 1:
+        return _windows_from_pages(pages, num_slots, window_size)
+
+    unit_page_lists = list(units.values())
+    slot_counts = [0] * len(unit_page_lists)
+    for i in range(num_slots):
+        slot_counts[i % len(unit_page_lists)] += 1
+
+    windows = []
+    for unit_pages, count in zip(unit_page_lists, slot_counts):
+        windows.extend(_windows_from_pages(unit_pages, count, window_size))
     return windows
 
 
@@ -4314,6 +4368,7 @@ def _pattern_to_dict(pattern: paper.Pattern) -> dict:
                 "key": s.key, "title": s.title, "instructions": s.instructions,
                 "marks_each": s.marks_each, "num_questions": s.num_questions,
                 "choice": s.choice, "attempt": s.attempt,
+                "unit_hint": s.unit_hint, "co_hint": s.co_hint,
             }
             for s in pattern.sections
         ],
@@ -4330,6 +4385,8 @@ def _pattern_from_dict(d: dict) -> paper.Pattern:
             num_questions=s["num_questions"],
             choice=s.get("choice", "none"),
             attempt=s.get("attempt"),
+            unit_hint=(s.get("unit_hint") or "").strip() or None,
+            co_hint=(s.get("co_hint") or "").strip() or None,
         )
         for s in d.get("sections", [])
     )
@@ -4389,6 +4446,12 @@ def _slot_label(slot: "PaperQuestion") -> str:
 class PaperCreateRequest(BaseModel):
     title: str
     subject: str | None = None
+    # Fix round 6, item 4: all optional, printed in the Word header only
+    # when filled in -- see models.Paper's own docstring.
+    subject_code: str | None = None
+    exam_date: str | None = None
+    class_division: str | None = None
+    institution: str | None = None
     pattern_key: str | None = None
     pattern: dict | None = None
     bloom_preset: str | None = None
@@ -4402,6 +4465,10 @@ class PaperCreateRequest(BaseModel):
 class PaperUpdateRequest(BaseModel):
     title: str | None = None
     subject: str | None = None
+    subject_code: str | None = None
+    exam_date: str | None = None
+    class_division: str | None = None
+    institution: str | None = None
     duration_minutes: int | None = None
 
 
@@ -4450,29 +4517,37 @@ def _compute_blueprint_actual(db: Session, paper_row: Paper) -> dict:
     so always use the intended level, "actual" is meant to show the real
     mix of what's really on the paper right now (Phase 5 fixes from
     browser testing, item 3); the mismatch itself is still listed in
-    `warnings` separately. Only one option of an either_or pair is
-    counted (marks_on_paper convention), same as blueprint_target/
-    blueprint_planned.
+    `warnings` separately. `by_level` and `by_unit` count only one option
+    of an either_or pair (marks_on_paper convention -- what a student
+    actually scores), same as blueprint_target/blueprint_planned.
+
+    Fix round 6, item 5: `by_unit_options_only` additionally counts ONLY
+    the option "b" slots, per unit -- marks a document was ALSO drawn on
+    for an either_or question's unanswered alternative, which by_unit
+    alone hides entirely (a document used only as either_or options
+    could show 0 marks in by_unit even though two whole questions were
+    written from it). The export route shows both, e.g. "21 + 20 in
+    options", so a paper that looks unbalanced by by_unit alone can still
+    be seen as fairly drawing on every document once both are shown.
     """
-    slots = (
+    all_slots = (
         db.query(PaperQuestion)
-        .filter(
-            PaperQuestion.paper_id == paper_row.id,
-            PaperQuestion.question_id.isnot(None),
-            or_(PaperQuestion.option.is_(None), PaperQuestion.option == "a")
-        )
+        .filter(PaperQuestion.paper_id == paper_row.id, PaperQuestion.question_id.isnot(None))
         .all()
     )
+    main_slots = [s for s in all_slots if s.option in (None, "a")]
+    option_b_slots = [s for s in all_slots if s.option == "b"]
 
     by_level = {level: 0 for level in bloom.level_keys()}
     by_unit = {}
+    by_unit_options_only = {}
 
-    if slots:
-        question_ids = [s.question_id for s in slots]
+    if all_slots:
+        question_ids = [s.question_id for s in all_slots]
         questions_by_id = {
             q.id: q for q in db.query(Question).filter(Question.id.in_(question_ids)).all()
         }
-        for slot in slots:
+        for slot in main_slots:
             question = questions_by_id.get(slot.question_id)
             if not question:
                 continue
@@ -4484,8 +4559,11 @@ def _compute_blueprint_actual(db: Session, paper_row: Paper) -> dict:
             by_level[effective_level] = by_level.get(effective_level, 0) + slot.marks
             if slot.book_id is not None:
                 by_unit[slot.book_id] = by_unit.get(slot.book_id, 0) + slot.marks
+        for slot in option_b_slots:
+            if slot.book_id is not None and questions_by_id.get(slot.question_id):
+                by_unit_options_only[slot.book_id] = by_unit_options_only.get(slot.book_id, 0) + slot.marks
 
-    return {"by_level": by_level, "by_unit": by_unit}
+    return {"by_level": by_level, "by_unit": by_unit, "by_unit_options_only": by_unit_options_only}
 
 
 def _paper_detail(db: Session, paper_row: Paper) -> dict:
@@ -4530,8 +4608,14 @@ def _paper_detail(db: Session, paper_row: Paper) -> dict:
     }
     blueprint_planned_by_level = {level: 0 for level in bloom.level_keys()}
     blueprint_planned_by_unit = {}
+    # Fix round 6, item 5: see _compute_blueprint_actual's by_unit_options_only.
+    blueprint_planned_by_unit_options_only = {}
     for s in plan:
-        if s.get("option") not in (None, "a"):
+        if s.get("option") == "b":
+            if s.get("unit_id") is not None:
+                blueprint_planned_by_unit_options_only[s["unit_id"]] = (
+                    blueprint_planned_by_unit_options_only.get(s["unit_id"], 0) + s["marks"]
+                )
             continue
         if s.get("bloom_level"):
             blueprint_planned_by_level[s["bloom_level"]] = (
@@ -4544,6 +4628,10 @@ def _paper_detail(db: Session, paper_row: Paper) -> dict:
         "id": paper_row.id,
         "title": paper_row.title,
         "subject": paper_row.subject,
+        "subject_code": paper_row.subject_code,
+        "exam_date": paper_row.exam_date,
+        "class_division": paper_row.class_division,
+        "institution": paper_row.institution,
         "pattern": pattern_dict,
         "total_marks": paper.total_marks(_pattern_from_dict(pattern_dict)),
         "bloom_targets": bloom_targets,
@@ -4562,7 +4650,11 @@ def _paper_detail(db: Session, paper_row: Paper) -> dict:
         "plan": plan,
         "slots": slot_items,
         "blueprint_target": blueprint_target,
-        "blueprint_planned": {"by_level": blueprint_planned_by_level, "by_unit": blueprint_planned_by_unit},
+        "blueprint_planned": {
+            "by_level": blueprint_planned_by_level,
+            "by_unit": blueprint_planned_by_unit,
+            "by_unit_options_only": blueprint_planned_by_unit_options_only,
+        },
         "blueprint_actual": _compute_blueprint_actual(db, paper_row),
         "created_at": paper_row.created_at.isoformat() if paper_row.created_at else None,
         "updated_at": paper_row.updated_at.isoformat() if paper_row.updated_at else None,
@@ -4620,32 +4712,85 @@ def _build_pattern_import_prompt(text: str) -> str:
         "The following is the text of an old/existing exam question paper "
         "(it may have been OCR'd from a scan or photo, so formatting can be "
         "rough). Identify its structure and transcribe its questions exactly "
-        "as written -- do not invent or rephrase anything.\n\n"
+        "as written -- do not invent or rephrase anything. If a question is "
+        "obviously an unfilled template placeholder (e.g. 'Question on Unit "
+        "2', 'TBD', or simply blank), transcribe that placeholder text "
+        "exactly as printed -- never invent real question content to fill "
+        "the gap.\n\n"
         "Return:\n"
         "- sections: one entry per printed section (e.g. 'Section A'), each "
         "with title, instructions (its printed instruction line, if any), "
         "marks_each (every question in that section is worth the same marks), "
         "num_questions (how many questions are printed in that section), "
-        "choice ('none' if every question must be answered, 'any_n' if the "
-        "student only attempts some of them, 'either_or' if each numbered "
-        "question offers two alternative options worth the same marks), and "
-        "attempt (only when choice is 'any_n': how many of num_questions the "
-        "student actually answers).\n"
+        "choice, and attempt (only when choice is 'any_n': how many of "
+        "num_questions the student actually answers). For choice, read the "
+        "section's own instruction line carefully -- these three are easy "
+        "to confuse:\n"
+        "  * 'none': every printed question must be answered. This INCLUDES "
+        "a numbered question with sub-parts the student must ALL answer "
+        "(e.g. 'Solve BOTH (a) and (b)', 'Attempt ALL parts', 'Answer the "
+        "following' with no alternative offered) -- every part is "
+        "mandatory, so this is 'none', NOT 'either_or', even though the "
+        "paper labels the parts (a)/(b).\n"
+        "  * 'any_n': the student only attempts SOME of the printed "
+        "questions (e.g. 'Attempt any 2 of the following 3 questions', "
+        "'Answer any THREE').\n"
+        "  * 'either_or': the paper explicitly offers a CHOICE between two "
+        "ALTERNATIVE questions worth the same marks, and the student "
+        "answers only ONE of them (e.g. 'Answer EITHER (a) OR (b)', "
+        "'Answer (a) or (b)'). Never use 'either_or' just because a "
+        "question happens to have parts labelled (a)/(b) -- only when the "
+        "wording itself is a genuine either/or choice.\n"
         "- duration_minutes and total_marks for the whole paper, if stated "
-        "anywhere on it.\n"
+        "anywhere on it (total_marks is whatever number the paper itself "
+        "prints, e.g. 'Max Marks: 30' -- transcribe it as printed even if "
+        "it doesn't match what the section layout above adds up to).\n"
         "- questions: every individual question found, each with section "
         "(matching one of the section titles above exactly), number (its "
-        "printed question number), option ('a' or 'b' if it's one half of an "
-        "either/or pair, omitted otherwise), text (the question exactly as "
-        "written), and marks.\n\n"
+        "printed question number), option ('a' or 'b' ONLY for a genuine "
+        "either/or CHOICE as defined above -- for a mandatory 'solve both "
+        "(a) and (b)' sub-question, leave option out entirely and give "
+        "each part its own number instead, e.g. '5(a)' and '5(b)'), text "
+        "(the question exactly as written), and marks.\n"
+        "- For each question, ALSO return (omit entirely if the paper "
+        "doesn't print the corresponding column -- never guess a value "
+        "for any of these):\n"
+        "  * bloom_level_hint: only if the paper itself prints a Bloom's "
+        "Taxonomy/BT level column for that question (e.g. 'L1', 'K3', "
+        "'Remember') -- map it to one of remember/understand/apply/"
+        "analyze/evaluate/create.\n"
+        "  * unit_hint: only if the paper prints a Unit/Module column for "
+        "that question -- copy its value exactly as printed (e.g. 'Unit 2').\n"
+        "  * co_hint: only if the paper prints a Course Outcome (CO) column "
+        "for that question -- copy its value exactly as printed (e.g. 'CO3').\n\n"
         f"Paper text:\n{text}"
     )
+
+
+def _most_common_hint(values: list) -> str | None:
+    """
+    The single hint value (e.g. a unit/CO label) shared by MOST of a
+    section's questions, or None if none of them printed one at all --
+    used to roll each QUESTION's unit_hint/co_hint (Fix round 6, item 9)
+    up into one per-SECTION hint, same as a teacher would set by hand in
+    the custom layout editor. A section with a genuine mix of units just
+    takes the most frequent one rather than guessing further.
+    """
+    present = [v.strip() for v in values if v and str(v).strip()]
+    if not present:
+        return None
+    return Counter(present).most_common(1)[0][0]
 
 
 def _pattern_from_import_result(result: dict) -> paper.Pattern:
     raw_sections = result.get("sections") or []
     if not raw_sections:
         raise ValueError("no sections found")
+
+    raw_questions = result.get("questions") or []
+
+    def _questions_for_section(title: str) -> list:
+        return [q for q in raw_questions if (q.get("section") or "").strip() == title]
 
     sections = tuple(
         paper.Section(
@@ -4656,6 +4801,16 @@ def _pattern_from_import_result(result: dict) -> paper.Pattern:
             num_questions=int(s["num_questions"]),
             choice=s.get("choice") if s.get("choice") in paper.CHOICE_KINDS else "none",
             attempt=int(s["attempt"]) if s.get("choice") == "any_n" and s.get("attempt") else None,
+            unit_hint=_most_common_hint([
+                q.get("unit_hint") for q in _questions_for_section(
+                    (s.get("title") or f"Section {_section_key_for_index(idx)}").strip()
+                )
+            ]),
+            co_hint=_most_common_hint([
+                q.get("co_hint") for q in _questions_for_section(
+                    (s.get("title") or f"Section {_section_key_for_index(idx)}").strip()
+                )
+            ]),
         )
         for idx, s in enumerate(raw_sections)
     )
@@ -4673,34 +4828,95 @@ def _section_key_for_index(idx: int) -> str:
     return chr(65 + idx) if idx < 26 else str(idx + 1)
 
 
+# Fix round 6, item 7: a template's own unfilled placeholder text ("Question
+# on Unit 2", "Question on unit 1/2/3", "TBD", "Question on Unit 3 - to be
+# added") was previously sent straight to the Bloom-level checker like any
+# real question -- which has no real content to classify, so it just
+# guessed something essentially at random (and that guess could come back
+# DIFFERENT for the exact same placeholder text on a different call).
+# Narrow and deliberately conservative: only "question"/"q" directly
+# followed by on/from/about/regarding a Unit/Chapter/Module and a number
+# matches -- a genuine real question that happens to mention a unit in
+# passing (e.g. "Explain the data structure covered in Unit 2.") does not.
+_PLACEHOLDER_QUESTION_PATTERN = re.compile(
+    r'^q(?:uestion)?\.?\s*(?:on|from|about|regarding)\s*(?:unit|chapter|module)s?'
+    r'\s*[\divxlcdmIVXLCDM]+(?:\s*[/,&]\s*[\divxlcdmIVXLCDM]+)*\.?$',
+    re.IGNORECASE
+)
+
+
+def _is_placeholder_question_text(text: str) -> bool:
+    text = (text or "").strip()
+    if not text:
+        return True
+    return bool(_PLACEHOLDER_QUESTION_PATTERN.match(text))
+
+
 def _estimate_bloom_mix(raw_questions: list):
     """
     Classifies an imported paper's questions with the existing (Phase 4B)
-    level checker, in one batched call, and returns marks + percentage per
-    level -- always clearly an ESTIMATE (the checker is independently
-    guessing a level from question text alone, same as it does for a
-    freshly-generated question, just with no "intended" level to compare
-    against here). None if there are no questions to classify, or the
-    checker is unavailable -- never blocks the import itself.
+    level checker, and returns marks + percentage per level -- always
+    clearly an ESTIMATE (the checker is independently guessing a level
+    from question text alone, same as it does for a freshly-generated
+    question, just with no "intended" level to compare against here).
+    None if there are no real questions to classify, or the checker is
+    unavailable -- never blocks the import itself.
+
+    Fix round 6, item 7, three fixes in one pass:
+      1. A placeholder question (_is_placeholder_question_text) is never
+         sent to the classifier at all -- it's excluded and counted
+         separately in the returned "placeholder_count" instead of
+         polluting the Bloom mix with a meaningless guess.
+      2. Classifies each UNIQUE remaining question text only ONCE (not
+         once per occurrence) -- the SAME text on this paper always gets
+         the SAME level, and it's also the batching this whole pipeline
+         asks for everywhere else (never one AI call's worth of work
+         scaling with a repeated question instead of a distinct one).
+      3. A question whose bloom_level_hint came from the paper's own
+         printed BT/Bloom's column (see _build_pattern_import_prompt)
+         uses that directly and skips the classifier for it entirely.
     """
     if not raw_questions:
         return None
 
-    question_texts = [str(q.get("text") or "") for q in raw_questions]
-    try:
-        detected_levels, _reused_flags = _classify_questions_with_gemini(question_texts)
-    except llm.LLMUnavailableError:
-        detected_levels = None
-    if not detected_levels:
-        return None
+    placeholder_count = 0
+    real_questions = []
+    for q in raw_questions:
+        if _is_placeholder_question_text(q.get("text")):
+            placeholder_count += 1
+        else:
+            real_questions.append(q)
+
+    hinted_ids = {id(q) for q in real_questions if bloom.is_valid_level(q.get("bloom_level_hint"))}
+    hinted = [q for q in real_questions if id(q) in hinted_ids]
+    unhinted = [q for q in real_questions if id(q) not in hinted_ids]
+
+    level_by_text = {str(q.get("text") or ""): q["bloom_level_hint"] for q in hinted}
+    unique_unhinted_texts = list(dict.fromkeys(
+        str(q.get("text") or "") for q in unhinted if str(q.get("text") or "") not in level_by_text
+    ))
+
+    if unique_unhinted_texts:
+        try:
+            detected_levels, _reused_flags = _classify_questions_with_gemini(unique_unhinted_texts)
+        except llm.LLMUnavailableError:
+            detected_levels = None
+        if detected_levels:
+            for text, level in zip(unique_unhinted_texts, detected_levels):
+                level_by_text.setdefault(text, level)
+        elif not hinted:
+            # Nothing hinted, and the checker is unavailable/unusable for
+            # everything else -- there's no level info at all.
+            return None
 
     marks_by_level = {level: 0 for level in bloom.level_keys()}
-    for q, level in zip(raw_questions, detected_levels):
+    for q in real_questions:
+        level = level_by_text.get(str(q.get("text") or ""))
         if level and bloom.is_valid_level(level):
             marks_by_level[level] += int(q.get("marks") or 0)
 
     total = sum(marks_by_level.values())
-    return {
+    result = {
         "estimated": True,
         "marks": marks_by_level,
         "percent": {
@@ -4708,6 +4924,9 @@ def _estimate_bloom_mix(raw_questions: list):
             for level, marks in marks_by_level.items()
         },
     }
+    if placeholder_count:
+        result["placeholder_count"] = placeholder_count
+    return result
 
 
 @app.post("/papers/import-pattern")
@@ -4784,10 +5003,18 @@ def import_paper_pattern(
 
     raw_questions = result.get("questions") or []
 
+    # Fix round 6, item 8: the layout the app actually BUILT from the
+    # detected sections (paper.total_marks) can legitimately differ from
+    # whatever total the original paper itself printed (e.g. a mis-read
+    # section, or the old paper itself being inconsistent) -- surfacing
+    # both lets the teacher see a mismatch (template says 30, we built
+    # 25) instead of silently trusting the computed one.
     return {
         "pattern": _pattern_to_dict(pattern),
         "questions": raw_questions,
         "bloom_mix": _estimate_bloom_mix(raw_questions),
+        "detected_total_marks": result.get("total_marks"),
+        "built_total_marks": paper.total_marks(pattern),
     }
 
 
@@ -4863,6 +5090,10 @@ def create_paper(
         user_id=current_user.id,
         title=payload.title,
         subject=payload.subject,
+        subject_code=payload.subject_code,
+        exam_date=payload.exam_date,
+        class_division=payload.class_division,
+        institution=payload.institution,
         pattern=json.dumps(_pattern_to_dict(pattern)),
         bloom_targets=json.dumps(bloom_targets),
         book_ids=json.dumps(payload.book_ids),
@@ -4939,6 +5170,18 @@ def update_paper(
 
     if payload.subject is not None:
         paper_row.subject = payload.subject.strip() or None
+
+    if payload.subject_code is not None:
+        paper_row.subject_code = payload.subject_code.strip() or None
+
+    if payload.exam_date is not None:
+        paper_row.exam_date = payload.exam_date.strip() or None
+
+    if payload.class_division is not None:
+        paper_row.class_division = payload.class_division.strip() or None
+
+    if payload.institution is not None:
+        paper_row.institution = payload.institution.strip() or None
 
     if payload.duration_minutes is not None:
         if payload.duration_minutes <= 0:
@@ -5135,15 +5378,47 @@ def generate_paper(db: Session, paper_row: Paper) -> None:
     empty_slots = [s for s in slots if s.question_id is None and s.bloom_level]
     warnings = json.loads(paper_row.warnings) if paper_row.warnings else []
 
+    # Fix round 6, item 9: a section's own optional unit_hint (teacher-set
+    # in the custom layout editor, or rolled up from an imported old
+    # paper's per-question unit column) pins that section's slots to one
+    # detected syllabus unit of its book. Those slots draw from their OWN
+    # per-(book, unit) pool -- sized exactly to how many hinted slots asked
+    # for it -- instead of the book's general pool, which (especially when
+    # that book only has a couple of slots overall) might never itself
+    # contain a window from the requested unit at all.
+    section_by_key = {s.key: s for s in pattern.sections}
+
+    def _slot_unit_hint(slot) -> str | None:
+        section = section_by_key.get(slot.section)
+        return (section.unit_hint or "").strip().lower() if section and section.unit_hint else None
+
+    hinted_slots = [s for s in empty_slots if _slot_unit_hint(s)]
+    unhinted_slots = [s for s in empty_slots if s not in hinted_slots]
+
     # One set of non-overlapping source windows per book, sized to exactly
-    # how many of ITS still-empty slots need filling -- a retry after a
-    # partial failure only consumes windows for the slots still empty.
-    book_ids = sorted({s.book_id for s in empty_slots if s.book_id})
+    # how many of ITS still-empty, UNHINTED slots need filling -- a retry
+    # after a partial failure only consumes windows for the slots still
+    # empty.
+    book_ids = sorted({s.book_id for s in unhinted_slots if s.book_id})
     windows_by_book = {
-        book_id: _assign_source_windows(db, book_id, sum(1 for s in empty_slots if s.book_id == book_id))
+        book_id: _assign_source_windows(db, book_id, sum(1 for s in unhinted_slots if s.book_id == book_id))
         for book_id in book_ids
     }
     next_window_index = {book_id: 0 for book_id in book_ids}
+
+    hint_counts = Counter((s.book_id, _slot_unit_hint(s)) for s in hinted_slots)
+    windows_by_hint = {}
+    for (book_id, unit_hint), count in hint_counts.items():
+        pages = (
+            db.query(Page)
+            .filter(Page.book_id == book_id, Page.is_front_matter.is_(False))
+            .order_by(Page.page_number, Page.chunk_number)
+            .all()
+        )
+        matching_pages = [p for p in pages if (p.unit_label or "").strip().lower() == unit_hint]
+        windows_by_hint[(book_id, unit_hint)] = _windows_from_pages(matching_pages or pages, count, 3)
+    next_window_index_by_hint = {key: 0 for key in windows_by_hint}
+
     # Fix round 5 follow-up, item 3: remembers which window option "a" of
     # an either_or pair landed on, so option "b" (always assigned right
     # after, below) can try to land on a DIFFERENT unit of the SAME book
@@ -5152,6 +5427,18 @@ def generate_paper(db: Session, paper_row: Paper) -> None:
 
     groups = {}
     for slot in empty_slots:
+        unit_hint = _slot_unit_hint(slot)
+        if unit_hint:
+            hint_key = (slot.book_id, unit_hint)
+            pool = windows_by_hint.get(hint_key) or []
+            idx = next_window_index_by_hint.get(hint_key, 0)
+            if idx >= len(pool):
+                continue
+            window = pool[idx]
+            next_window_index_by_hint[hint_key] = idx + 1
+            groups.setdefault((slot.bloom_level, slot.marks, slot.book_id), []).append((slot, window))
+            continue
+
         pool = windows_by_book.get(slot.book_id) or []
         idx = next_window_index.get(slot.book_id, 0)
         if idx >= len(pool):
@@ -5407,14 +5694,14 @@ def swap_paper_slot(
             detail=f"This question is worth {question.marks} marks, but the slot needs {slot.marks}."
         )
 
-    allowed_levels = paper.levels_allowed_for_marks(slot.marks)
+    pattern = _pattern_from_dict(json.loads(paper_row.pattern))
+    allowed_levels = paper.levels_allowed_for_marks(slot.marks, pattern.paper_kind)
     if question.bloom_level not in allowed_levels:
         raise HTTPException(
             status_code=400,
             detail=f"'{question.bloom_level}' is not an allowed level for a {slot.marks}-mark slot."
         )
 
-    pattern = _pattern_from_dict(json.loads(paper_row.pattern))
     if question.type not in paper.allowed_types_for_slot(question.bloom_level, slot.marks, pattern.paper_kind):
         raise HTTPException(
             status_code=400,
@@ -5565,11 +5852,10 @@ def get_paper_slot_candidates(
     paper_row = _get_owned_paper_or_404(db, paper_id, current_user.id)
     slot = _get_paper_slot_or_404(db, paper_row.id, slot_id)
 
-    allowed_levels = paper.levels_allowed_for_marks(slot.marks)
+    pattern = _pattern_from_dict(json.loads(paper_row.pattern))
+    allowed_levels = paper.levels_allowed_for_marks(slot.marks, pattern.paper_kind)
     if not allowed_levels:
         return []
-
-    pattern = _pattern_from_dict(json.loads(paper_row.pattern))
 
     candidates = (
         db.query(Question)

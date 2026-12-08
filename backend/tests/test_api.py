@@ -5042,6 +5042,78 @@ def test_create_paper_builds_plan_without_any_llm_call(client, phase5b_headers, 
     assert set(data["blueprint_target"].keys()) == set(data["blueprint_planned"]["by_level"].keys())
 
 
+# -----------------------------
+# FIX ROUND 6, ITEM 4: optional header fields (subject code, exam date,
+# class/division, institution) are saved with the paper and round-trip
+# through both create and PATCH update.
+# -----------------------------
+def test_create_paper_accepts_optional_header_fields(client, phase5b_headers):
+    headers = phase5b_headers
+    book_id = _upload_paper_doc(client, headers, "paper_header_fields.txt")
+
+    res = client.post(
+        "/papers", headers=headers,
+        json={
+            "title": "Header Fields Paper", "pattern": SMALL_PATTERN, "bloom_targets": SMALL_BLOOM_TARGETS,
+            "book_ids": [book_id], "subject": "Networks", "subject_code": "CS301",
+            "exam_date": "2026-03-14", "class_division": "III B.Tech CSE - A",
+            "institution": "Example Institute of Technology",
+        }
+    )
+    assert res.status_code == 200, res.text
+    data = res.json()
+    assert data["subject_code"] == "CS301"
+    assert data["exam_date"] == "2026-03-14"
+    assert data["class_division"] == "III B.Tech CSE - A"
+    assert data["institution"] == "Example Institute of Technology"
+
+
+def test_create_paper_header_fields_default_to_null(client, phase5b_headers):
+    headers = phase5b_headers
+    book_id = _upload_paper_doc(client, headers, "paper_header_fields_default.txt")
+    data = _create_paper(client, headers, [book_id], title="No Header Fields Paper")
+    assert data["subject_code"] is None
+    assert data["exam_date"] is None
+    assert data["class_division"] is None
+    assert data["institution"] is None
+
+
+def test_update_paper_sets_and_clears_header_fields(client, phase5b_headers):
+    headers = phase5b_headers
+    book_id = _upload_paper_doc(client, headers, "paper_header_fields_update.txt")
+    paper_data = _create_paper(client, headers, [book_id], title="Update Header Fields Paper")
+
+    res = client.patch(
+        f"/papers/{paper_data['id']}", headers=headers,
+        json={"subject_code": "CS301", "exam_date": "2026-03-14", "class_division": "III CSE - A",
+              "institution": "Example Institute"}
+    )
+    assert res.status_code == 200, res.text
+    data = res.json()
+    assert data["subject_code"] == "CS301"
+    assert data["exam_date"] == "2026-03-14"
+    assert data["class_division"] == "III CSE - A"
+    assert data["institution"] == "Example Institute"
+
+    # Blanking a field back out clears it (same convention as subject).
+    res2 = client.patch(f"/papers/{paper_data['id']}", headers=headers, json={"subject_code": "  "})
+    assert res2.status_code == 200, res2.text
+    assert res2.json()["subject_code"] is None
+    # Fields not mentioned in this second PATCH are left untouched.
+    assert res2.json()["institution"] == "Example Institute"
+
+
+def test_update_paper_header_fields_are_owner_only(client, phase5b_headers, phase5b_other_headers):
+    headers = phase5b_headers
+    book_id = _upload_paper_doc(client, headers, "paper_header_fields_owner.txt")
+    paper_data = _create_paper(client, headers, [book_id], title="Owner Only Header Paper")
+
+    res = client.patch(
+        f"/papers/{paper_data['id']}", headers=phase5b_other_headers, json={"institution": "Hijacked"}
+    )
+    assert res.status_code == 404
+
+
 def test_create_paper_rejects_invalid_pattern(client, phase5b_headers):
     headers = phase5b_headers
     book_id = _upload_paper_doc(client, headers, "paper_bad_pattern.txt")
@@ -5808,6 +5880,63 @@ def test_unit_label_for_window_returns_none_with_no_detected_units():
     assert main._unit_label_for_window(window) is None
 
 
+# --- Fix round 6, item 9: windows are spread ROUND-ROBIN across a book's
+# detected units, not purely by raw page position -- otherwise whichever
+# unit happens to have more pages gets more windows (and so more
+# questions) even when a "balanced" paper should treat every unit
+# equally. ---
+def test_assign_source_windows_balances_across_units_round_robin(client, phase5b_headers):
+    headers = phase5b_headers
+    book_id = _upload_paper_doc(client, headers, "unit_balance_windows.txt")
+
+    db = TestSessionLocal()
+    try:
+        pages = (
+            db.query(main.Page)
+            .filter(main.Page.book_id == book_id, main.Page.is_front_matter.is_(False))
+            .order_by(main.Page.page_number, main.Page.chunk_number)
+            .all()
+        )
+        assert len(pages) >= 4
+        # Unit 1 gets most of the document; unit 2 gets just the tail --
+        # a pure position-based split would give unit 1 far more windows.
+        split = len(pages) - 2
+        for p in pages[:split]:
+            p.unit_label = "unit 1"
+        for p in pages[split:]:
+            p.unit_label = "unit 2"
+        db.commit()
+
+        windows = main._assign_source_windows(db, book_id, 4, window_size=1)
+        labels = [main._unit_label_for_window(w) for w in windows]
+        assert labels.count("unit 1") == 2
+        assert labels.count("unit 2") == 2
+    finally:
+        db.close()
+
+
+def test_assign_source_windows_falls_back_to_position_split_with_no_units(client, phase5b_headers):
+    headers = phase5b_headers
+    book_id = _upload_paper_doc(client, headers, "no_units_windows.txt")
+
+    db = TestSessionLocal()
+    try:
+        # PAPER_BOOK_CONTENT has no "Unit N" headings, so every page's
+        # unit_label is already None -- _assign_source_windows should
+        # behave exactly like the plain position-based split.
+        direct = main._windows_from_pages(
+            db.query(main.Page)
+            .filter(main.Page.book_id == book_id, main.Page.is_front_matter.is_(False))
+            .order_by(main.Page.page_number, main.Page.chunk_number)
+            .all(),
+            4, 3,
+        )
+        via_assign = main._assign_source_windows(db, book_id, 4, window_size=3)
+        assert [w.content for w in via_assign] == [w.content for w in direct]
+    finally:
+        db.close()
+
+
 def _build_pptx_deck(slides: list) -> bytes:
     """
     `slides` is a list of (title, [body_line, ...]). Mirrors
@@ -5984,6 +6113,127 @@ def test_generate_paper_either_or_pair_uses_different_units_of_same_book(client,
         assert set(units) == {"unit 1", "unit 2"}
     finally:
         db.close()
+
+
+# --- Fix round 6, item 9: a section's own unit_hint pins its slots to
+# that one detected syllabus unit of its book. ---
+def test_generate_paper_section_with_unit_hint_pins_its_slot_to_that_unit(client, phase5b_headers, monkeypatch):
+    import llm as llm_module
+
+    headers = phase5b_headers
+    book_id = _upload_paper_doc(client, headers, "unit_hint_pin.txt")
+
+    db = TestSessionLocal()
+    try:
+        db.query(main.Page).filter(main.Page.book_id == book_id).delete()
+        db.commit()
+        for i in range(1, 5):
+            db.add(main.Page(
+                book_id=book_id, page_number=i, chunk_number=1,
+                content=(
+                    f"Explain concept number {i} in enough depth for a "
+                    f"ten mark analyze level answer about topic {i}."
+                ),
+                unit_label="unit 1" if i <= 2 else "unit 2",
+            ))
+        db.commit()
+    finally:
+        db.close()
+
+    pattern = {
+        "key": "unit_hint_test", "name": "Unit Hint Test", "duration_minutes": 60, "paper_kind": "written",
+        "sections": [
+            {"key": "X", "title": "Section X", "instructions": "Answer all.",
+             "marks_each": 10, "num_questions": 1, "choice": "none", "unit_hint": "Unit 2"},
+        ],
+    }
+    bloom_targets = {"remember": 0, "understand": 0, "apply": 0, "analyze": 100, "evaluate": 0, "create": 0}
+    paper_data = _create_paper(
+        client, headers, [book_id], pattern=pattern, bloom_targets=bloom_targets, title="Unit Hint Paper"
+    )
+
+    monkeypatch.setattr(llm_module, "generate_json", _make_paper_llm_fake(monkeypatch))
+    main.limiter.reset()
+    res = client.post(f"/papers/{paper_data['id']}/generate", headers=headers)
+    assert res.status_code == 202, res.text
+
+    detail = client.get(f"/papers/{paper_data['id']}", headers=headers).json()
+    slot = detail["slots"][0]
+    assert slot["question"] is not None
+
+    db = TestSessionLocal()
+    try:
+        question = db.query(main.Question).filter(main.Question.id == slot["question"]["question_id"]).first()
+        page = db.query(main.Page).filter(main.Page.id == question.page_id).first()
+        assert page.unit_label == "unit 2"
+    finally:
+        db.close()
+
+
+def test_generate_paper_section_with_unit_hint_falls_back_when_book_has_no_matching_unit(
+    client, phase5b_headers, monkeypatch
+):
+    """Fix round 6, item 9: an unmatched unit_hint never blocks generation -- it just falls back."""
+    import llm as llm_module
+
+    headers = phase5b_headers
+    book_id = _upload_paper_doc(client, headers, "unit_hint_no_match.txt")  # no unit_label at all
+
+    pattern = {
+        "key": "unit_hint_test2", "name": "Unit Hint Fallback Test", "duration_minutes": 60, "paper_kind": "written",
+        "sections": [
+            {"key": "X", "title": "Section X", "instructions": "Answer all.",
+             "marks_each": 10, "num_questions": 1, "choice": "none", "unit_hint": "unit 9"},
+        ],
+    }
+    bloom_targets = {"remember": 0, "understand": 0, "apply": 0, "analyze": 100, "evaluate": 0, "create": 0}
+    paper_data = _create_paper(
+        client, headers, [book_id], pattern=pattern, bloom_targets=bloom_targets, title="Unit Hint Fallback Paper"
+    )
+
+    monkeypatch.setattr(llm_module, "generate_json", _make_paper_llm_fake(monkeypatch))
+    main.limiter.reset()
+    res = client.post(f"/papers/{paper_data['id']}/generate", headers=headers)
+    assert res.status_code == 202, res.text
+
+    detail = client.get(f"/papers/{paper_data['id']}", headers=headers).json()
+    assert detail["slots"][0]["question"] is not None
+
+
+# --- Fix round 6, item 5: "Marks by document" counts both either_or
+# options fairly, not just option (a). ---
+def test_blueprint_counts_either_or_option_b_marks_separately(client, phase5b_headers, monkeypatch):
+    import llm as llm_module
+
+    headers = phase5b_headers
+    book_id = _upload_paper_doc(client, headers, "either_or_blueprint.txt")
+    pattern = {
+        "key": "either_or_test", "name": "Either/Or Test", "duration_minutes": 30, "paper_kind": "written",
+        "sections": [
+            {"key": "C", "title": "Section C", "instructions": "Answer EITHER (a) OR (b).",
+             "marks_each": 10, "num_questions": 1, "choice": "either_or"},
+        ],
+    }
+    bloom_targets = {"remember": 0, "understand": 0, "apply": 0, "analyze": 100, "evaluate": 0, "create": 0}
+    paper_data = _create_paper(
+        client, headers, [book_id], pattern=pattern, bloom_targets=bloom_targets, title="Either Or Blueprint Paper"
+    )
+
+    monkeypatch.setattr(llm_module, "generate_json", _make_paper_llm_fake(monkeypatch))
+    main.limiter.reset()
+    client.post(f"/papers/{paper_data['id']}/generate", headers=headers)
+
+    detail = client.get(f"/papers/{paper_data['id']}", headers=headers).json()
+    assert all(s["question"] is not None for s in detail["slots"])
+
+    actual = detail["blueprint_actual"]
+    planned = detail["blueprint_planned"]
+    assert sum(actual["by_unit"].values()) == 10  # only option (a) counts toward the main total
+    assert sum(actual["by_unit_options_only"].values()) == 10  # option (b)'s marks, shown separately
+    assert sum(planned["by_unit"].values()) == 10
+    assert sum(planned["by_unit_options_only"].values()) == 10
+    # Both figures are for the SAME document -- same book_id key in both.
+    assert set(actual["by_unit"].keys()) == set(actual["by_unit_options_only"].keys())
 
 
 def test_generate_retries_still_empty_slot_with_wider_window(client, phase5b_headers, monkeypatch):
@@ -6724,6 +6974,32 @@ def test_export_student_succeeds_with_correct_content_type_and_filename(client, 
     assert len(res.content) > 0
 
 
+def test_export_shows_header_fields_when_the_paper_has_them(client, phase5b_headers, monkeypatch):
+    from docx import Document as DocxDocument
+    import io
+    import llm as llm_module
+
+    headers = phase5b_headers
+    book_id = _upload_paper_doc(client, headers, "export_header_fields.txt")
+    paper_data = _create_paper(client, headers, [book_id], title="Export Header Fields Paper")
+    client.patch(
+        f"/papers/{paper_data['id']}", headers=headers,
+        json={"subject": "Networks", "subject_code": "CS301", "exam_date": "2026-03-14",
+              "class_division": "III CSE - A", "institution": "Example Institute"}
+    )
+    monkeypatch.setattr(llm_module, "generate_json", _make_paper_llm_fake(monkeypatch))
+    main.limiter.reset()
+    client.post(f"/papers/{paper_data['id']}/generate", headers=headers)
+
+    res = client.get(f"/papers/{paper_data['id']}/export", headers=headers, params={"kind": "student"})
+    assert res.status_code == 200, res.text
+    text = "\n".join(p.text for p in DocxDocument(io.BytesIO(res.content)).paragraphs)
+    assert "Example Institute" in text
+    assert "Networks (CS301)" in text
+    assert "Date: 2026-03-14" in text
+    assert "Class/Division: III CSE - A" in text
+
+
 def test_export_filename_strips_unsafe_characters(client, phase5b_headers, monkeypatch):
     import llm as llm_module
 
@@ -6921,6 +7197,340 @@ def test_import_paper_pattern_file_not_added_to_documents_or_storage(client, pha
     assert len(books_after) == len(books_before)  # never added as a document
 
     assert captured.get("bytes") == b"Some old paper text content."
+
+
+def test_create_paper_round_trips_section_unit_and_co_hint(client, phase5b_headers):
+    headers = phase5b_headers
+    book_id = _upload_paper_doc(client, headers, "unit_hint_round_trip.txt")
+    pattern = {
+        "key": "custom", "name": "Custom", "duration_minutes": 60, "paper_kind": "written",
+        "sections": [
+            {"key": "A", "title": "Section A", "instructions": "Answer all.",
+             "marks_each": 5, "num_questions": 2, "choice": "none",
+             "unit_hint": "Unit 2", "co_hint": "CO3"},
+        ],
+    }
+    data = _create_paper(client, headers, [book_id], pattern=pattern, title="Unit Hint Round Trip Paper")
+
+    detail = client.get(f"/papers/{data['id']}", headers=headers).json()
+    section = detail["pattern"]["sections"][0]
+    assert section["unit_hint"] == "Unit 2"
+    assert section["co_hint"] == "CO3"
+
+
+def test_create_paper_section_without_hints_defaults_to_null(client, phase5b_headers):
+    headers = phase5b_headers
+    book_id = _upload_paper_doc(client, headers, "unit_hint_absent.txt")
+    pattern = {
+        "key": "custom", "name": "Custom", "duration_minutes": 60, "paper_kind": "written",
+        "sections": [
+            {"key": "A", "title": "Section A", "instructions": "Answer all.",
+             "marks_each": 5, "num_questions": 2, "choice": "none"},
+        ],
+    }
+    data = _create_paper(client, headers, [book_id], pattern=pattern, title="No Hints Paper")
+
+    detail = client.get(f"/papers/{data['id']}", headers=headers).json()
+    section = detail["pattern"]["sections"][0]
+    assert section["unit_hint"] is None
+    assert section["co_hint"] is None
+
+
+def test_most_common_hint_picks_the_majority_value():
+    assert main._most_common_hint(["Unit 2", "Unit 2", "Unit 3"]) == "Unit 2"
+
+
+def test_most_common_hint_returns_none_when_all_blank():
+    assert main._most_common_hint([None, "", "  "]) is None
+
+
+def test_import_paper_pattern_rolls_up_per_question_unit_hint_to_the_section(client, phase5b_headers, monkeypatch):
+    import llm as llm_module
+
+    headers = phase5b_headers
+
+    def fake(prompt, schema, system=None):
+        if schema is main.CLASSIFIER_SCHEMA:
+            return {"items": [{"id": 1, "level": "apply"}, {"id": 2, "level": "apply"}]}
+        return {
+            "duration_minutes": 60, "total_marks": 10,
+            "sections": [{
+                "title": "Section A", "instructions": "Answer all.",
+                "marks_each": 5, "num_questions": 2, "choice": "none", "attempt": None
+            }],
+            "questions": [
+                {
+                    "section": "Section A", "number": "1", "text": "Question one.", "marks": 5,
+                    "unit_hint": "Unit 2", "co_hint": "CO1",
+                },
+                {
+                    "section": "Section A", "number": "2", "text": "Question two.", "marks": 5,
+                    "unit_hint": "Unit 2", "co_hint": "CO1",
+                },
+            ],
+        }
+    monkeypatch.setattr(llm_module, "generate_json", fake)
+
+    main.limiter.reset()
+    res = client.post(
+        "/papers/import-pattern", headers=headers,
+        files={"file": ("unit_hints.txt", b"paper text", "text/plain")}
+    )
+    assert res.status_code == 200, res.text
+    section = res.json()["pattern"]["sections"][0]
+    assert section["unit_hint"] == "Unit 2"
+    assert section["co_hint"] == "CO1"
+
+
+def test_import_paper_pattern_prompt_disambiguates_choice_kinds():
+    prompt = main._build_pattern_import_prompt("some old paper text")
+    assert "Solve BOTH" in prompt
+    assert "Attempt any 2 of the following 3 questions" in prompt
+    assert "Answer EITHER (a) OR (b)" in prompt
+    assert "never guess" in prompt.lower()
+
+
+def test_import_paper_pattern_solve_both_is_choice_none_with_separate_numbers(client, phase5b_headers, monkeypatch):
+    import llm as llm_module
+
+    headers = phase5b_headers
+
+    def fake(prompt, schema, system=None):
+        if schema is main.CLASSIFIER_SCHEMA:
+            return {"items": [{"id": 1, "level": "apply"}, {"id": 2, "level": "apply"}]}
+        return {
+            "duration_minutes": 60, "total_marks": 10,
+            "sections": [{
+                "title": "Section A", "instructions": "Solve BOTH (a) and (b).",
+                "marks_each": 5, "num_questions": 2, "choice": "none", "attempt": None
+            }],
+            "questions": [
+                {"section": "Section A", "number": "5(a)", "text": "Solve for x in equation 1.", "marks": 5},
+                {"section": "Section A", "number": "5(b)", "text": "Solve for y in equation 2.", "marks": 5},
+            ],
+        }
+    monkeypatch.setattr(llm_module, "generate_json", fake)
+
+    main.limiter.reset()
+    res = client.post(
+        "/papers/import-pattern", headers=headers,
+        files={"file": ("solve_both.txt", b"paper text", "text/plain")}
+    )
+    assert res.status_code == 200, res.text
+    data = res.json()
+    assert data["pattern"]["sections"][0]["choice"] == "none"
+    numbers = {q["number"] for q in data["questions"]}
+    assert numbers == {"5(a)", "5(b)"}
+    assert all("option" not in q or not q["option"] for q in data["questions"])
+
+
+def test_import_paper_pattern_attempt_any_n_of_three(client, phase5b_headers, monkeypatch):
+    import llm as llm_module
+
+    headers = phase5b_headers
+
+    def fake(prompt, schema, system=None):
+        if schema is main.CLASSIFIER_SCHEMA:
+            return {"items": [{"id": i, "level": "understand"} for i in range(1, 4)]}
+        return {
+            "duration_minutes": 60, "total_marks": 10,
+            "sections": [{
+                "title": "Section A", "instructions": "Attempt any two of the following three questions.",
+                "marks_each": 5, "num_questions": 3, "choice": "any_n", "attempt": 2
+            }],
+            "questions": [
+                {"section": "Section A", "number": "1", "text": "Question one.", "marks": 5},
+                {"section": "Section A", "number": "2", "text": "Question two.", "marks": 5},
+                {"section": "Section A", "number": "3", "text": "Question three.", "marks": 5},
+            ],
+        }
+    monkeypatch.setattr(llm_module, "generate_json", fake)
+
+    main.limiter.reset()
+    res = client.post(
+        "/papers/import-pattern", headers=headers,
+        files={"file": ("any_n.txt", b"paper text", "text/plain")}
+    )
+    assert res.status_code == 200, res.text
+    section = res.json()["pattern"]["sections"][0]
+    assert section["choice"] == "any_n"
+    assert section["attempt"] == 2
+
+
+def test_import_paper_pattern_either_or_sets_option_on_both_alternatives(client, phase5b_headers, monkeypatch):
+    import llm as llm_module
+
+    headers = phase5b_headers
+
+    def fake(prompt, schema, system=None):
+        if schema is main.CLASSIFIER_SCHEMA:
+            return {"items": [{"id": 1, "level": "apply"}, {"id": 2, "level": "apply"}]}
+        return {
+            "duration_minutes": 60, "total_marks": 10,
+            "sections": [{
+                "title": "Section A", "instructions": "Answer EITHER (a) OR (b).",
+                "marks_each": 10, "num_questions": 1, "choice": "either_or", "attempt": None
+            }],
+            "questions": [
+                {"section": "Section A", "number": "1", "option": "a", "text": "Alternative A.", "marks": 10},
+                {"section": "Section A", "number": "1", "option": "b", "text": "Alternative B.", "marks": 10},
+            ],
+        }
+    monkeypatch.setattr(llm_module, "generate_json", fake)
+
+    main.limiter.reset()
+    res = client.post(
+        "/papers/import-pattern", headers=headers,
+        files={"file": ("either_or.txt", b"paper text", "text/plain")}
+    )
+    assert res.status_code == 200, res.text
+    data = res.json()
+    assert data["pattern"]["sections"][0]["choice"] == "either_or"
+    options = {q["option"] for q in data["questions"]}
+    assert options == {"a", "b"}
+
+
+def test_import_paper_pattern_surfaces_detected_vs_built_total_marks_mismatch(client, phase5b_headers, monkeypatch):
+    import llm as llm_module
+
+    headers = phase5b_headers
+
+    def fake(prompt, schema, system=None):
+        if schema is main.CLASSIFIER_SCHEMA:
+            return {"items": []}
+        return {
+            "duration_minutes": 60, "total_marks": 30,  # printed on the old paper
+            "sections": [{
+                "title": "Section A", "instructions": "Answer all.",
+                "marks_each": 5, "num_questions": 5, "choice": "none", "attempt": None
+            }],
+            "questions": [],
+        }
+    monkeypatch.setattr(llm_module, "generate_json", fake)
+
+    main.limiter.reset()
+    res = client.post(
+        "/papers/import-pattern", headers=headers,
+        files={"file": ("mismatch.txt", b"paper text", "text/plain")}
+    )
+    assert res.status_code == 200, res.text
+    data = res.json()
+    assert data["detected_total_marks"] == 30
+    assert data["built_total_marks"] == 25  # 5 questions x 5 marks
+
+
+def test_import_paper_pattern_excludes_placeholder_questions_from_bloom_mix(client, phase5b_headers, monkeypatch):
+    import llm as llm_module
+
+    headers = phase5b_headers
+    classify_calls = []
+
+    def fake(prompt, schema, system=None):
+        if schema is main.CLASSIFIER_SCHEMA:
+            classify_calls.append(prompt)
+            return {"items": [{"id": 1, "level": "apply"}]}
+        return {
+            "duration_minutes": 60, "total_marks": 15,
+            "sections": [{
+                "title": "Section A", "instructions": "Answer all.",
+                "marks_each": 5, "num_questions": 3, "choice": "none", "attempt": None
+            }],
+            "questions": [
+                {"section": "Section A", "number": "1", "text": "Question on Unit 2", "marks": 5},
+                {"section": "Section A", "number": "2", "text": "Question on unit 3", "marks": 5},
+                {"section": "Section A", "number": "3", "text": "Explain how a hash table resolves collisions.", "marks": 5},
+            ],
+        }
+    monkeypatch.setattr(llm_module, "generate_json", fake)
+
+    main.limiter.reset()
+    res = client.post(
+        "/papers/import-pattern", headers=headers,
+        files={"file": ("placeholders.txt", b"paper text", "text/plain")}
+    )
+    assert res.status_code == 200, res.text
+    data = res.json()
+    assert data["bloom_mix"]["placeholder_count"] == 2
+    # Only the one real question's 5 marks were classified.
+    assert sum(data["bloom_mix"]["marks"].values()) == 5
+    assert len(classify_calls) == 1
+    assert "Unit 2" not in classify_calls[0]
+
+
+def test_import_paper_pattern_identical_question_text_gets_same_level_from_one_call(
+    client, phase5b_headers, monkeypatch
+):
+    import llm as llm_module
+
+    headers = phase5b_headers
+    classify_calls = []
+
+    def fake(prompt, schema, system=None):
+        if schema is main.CLASSIFIER_SCHEMA:
+            classify_calls.append(prompt)
+            return {"items": [{"id": 1, "level": "evaluate"}]}
+        return {
+            "duration_minutes": 60, "total_marks": 10,
+            "sections": [{
+                "title": "Section A", "instructions": "Answer all.",
+                "marks_each": 5, "num_questions": 2, "choice": "none", "attempt": None
+            }],
+            "questions": [
+                {"section": "Section A", "number": "1", "text": "Critique this design decision.", "marks": 5},
+                {"section": "Section A", "number": "2", "text": "Critique this design decision.", "marks": 5},
+            ],
+        }
+    monkeypatch.setattr(llm_module, "generate_json", fake)
+
+    main.limiter.reset()
+    res = client.post(
+        "/papers/import-pattern", headers=headers,
+        files={"file": ("dup_text.txt", b"paper text", "text/plain")}
+    )
+    assert res.status_code == 200, res.text
+    data = res.json()
+    # One classifier call covering the single unique text, both
+    # occurrences (10 marks total) land under the same level.
+    assert len(classify_calls) == 1
+    assert data["bloom_mix"]["marks"]["evaluate"] == 10
+
+
+def test_import_paper_pattern_uses_bloom_level_hint_without_reclassifying(client, phase5b_headers, monkeypatch):
+    import llm as llm_module
+
+    headers = phase5b_headers
+    classify_calls = []
+
+    def fake(prompt, schema, system=None):
+        if schema is main.CLASSIFIER_SCHEMA:
+            classify_calls.append(prompt)
+            return {"items": [{"id": 1, "level": "remember"}]}  # would be wrong if used
+        return {
+            "duration_minutes": 60, "total_marks": 5,
+            "sections": [{
+                "title": "Section A", "instructions": "Answer all.",
+                "marks_each": 5, "num_questions": 1, "choice": "none", "attempt": None
+            }],
+            "questions": [
+                {
+                    "section": "Section A", "number": "1",
+                    "text": "Design a caching strategy for this system.", "marks": 5,
+                    "bloom_level_hint": "create",
+                },
+            ],
+        }
+    monkeypatch.setattr(llm_module, "generate_json", fake)
+
+    main.limiter.reset()
+    res = client.post(
+        "/papers/import-pattern", headers=headers,
+        files={"file": ("hinted.txt", b"paper text", "text/plain")}
+    )
+    assert res.status_code == 200, res.text
+    data = res.json()
+    assert data["bloom_mix"]["marks"]["create"] == 5
+    assert data["bloom_mix"]["marks"]["remember"] == 0
+    assert len(classify_calls) == 0
 
 
 # =============================

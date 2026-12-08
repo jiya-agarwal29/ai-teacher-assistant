@@ -38,6 +38,14 @@ GENERAL_INSTRUCTIONS = (
     "the right."
 )
 
+# Fix round 6, item 3: a written paper's "write your answers in the space
+# provided" makes no sense on an MCQ paper -- there's no space to write
+# in, only an option to choose.
+MCQ_GENERAL_INSTRUCTIONS = (
+    "Choose one correct option for each question unless a section says "
+    "otherwise. Marks for each question are shown in brackets on the right."
+)
+
 MCQ_LETTERS = ("A", "B", "C", "D")
 TRUE_FALSE_TEXT = {"A": "True", "B": "False"}
 
@@ -52,12 +60,13 @@ def build_docx(paper: dict, kind: str) -> io.BytesIO:
 
     doc = Document()
     _set_base_style(doc)
-    _add_header(doc, paper)
+    _add_header(doc, paper, kind)
 
     if kind == "answer_key":
         _add_answer_key(doc, paper)
     else:
-        _add_general_instructions(doc)
+        paper_kind = (paper.get("pattern") or {}).get("paper_kind") or "written"
+        _add_general_instructions(doc, paper_kind)
         _add_sections(doc, paper, kind)
 
     if kind == "teacher":
@@ -141,6 +150,23 @@ def _total_marks(paper: dict) -> int:
     return total
 
 
+def _distinct_marks_each_phrase(paper: dict) -> str:
+    """
+    "1 mark", "2 or 5 marks", "2, 5 or 10 marks" -- the paper's OWN
+    distinct marks_each values, in ascending order (Fix round 6, item 6:
+    the blueprint note used to always say "(2, 5 or 10)" verbatim, which
+    was simply wrong for any paper not shaped like mid_sem_50 -- an
+    all-1-mark MCQ paper read "worth fixed marks (2, 5 or 10)").
+    """
+    values = sorted({s["marks_each"] for s in (paper.get("pattern") or {}).get("sections", [])})
+    if not values:
+        return "a fixed amount"
+    if len(values) == 1:
+        return _marks_word(values[0])
+    parts = [_fmt_marks(v) for v in values]
+    return f"{', '.join(parts[:-1])} or {parts[-1]} marks"
+
+
 def _format_duration(minutes) -> str:
     """120 -> "2 hours", 90 -> "1 hour 30 minutes", 60 -> "1 hour", 45 -> "45 minutes"."""
     if not minutes:
@@ -205,17 +231,42 @@ def _fmt_marks(value) -> str:
     return str(int(value)) if float(value) == int(value) else f"{value:.1f}"
 
 
+def _marks_word(value) -> str:
+    """"1 mark" but "2 marks"/"1.5 marks" (Fix round 6, item 3: a 1-mark MCQ paper must never read "1 marks")."""
+    return f"{_fmt_marks(value)} mark" if (value or 0) == 1 else f"{_fmt_marks(value)} marks"
+
+
 # -----------------------------
 # Header / instructions
 # -----------------------------
-def _add_header(doc: Document, paper: dict) -> None:
+def _subject_line(paper: dict) -> str:
+    """"Networks" alone, or "Networks (CS301)" when a subject code was given (Fix round 6, item 4)."""
+    subject = paper.get("subject")
+    code = paper.get("subject_code")
+    if subject and code:
+        return f"{subject} ({code})"
+    return subject or code or ""
+
+
+def _add_header(doc: Document, paper: dict, kind: str) -> None:
+    # Fix round 6, item 4: an optional institution name prints as its own
+    # centered line above the title, the way a real letterhead would --
+    # left out entirely (no blank line either) when the teacher never
+    # filled it in.
+    institution = paper.get("institution")
+    if institution:
+        inst_p = doc.add_paragraph()
+        inst_p.alignment = WD_ALIGN_PARAGRAPH.CENTER
+        inst_p.add_run(institution).bold = True
+
     title = doc.add_heading(paper.get("title") or "Untitled Paper", level=0)
     title.alignment = WD_ALIGN_PARAGRAPH.CENTER
 
-    if paper.get("subject"):
+    subject_line = _subject_line(paper)
+    if subject_line:
         subtitle = doc.add_paragraph()
         subtitle.alignment = WD_ALIGN_PARAGRAPH.CENTER
-        subtitle.add_run(paper["subject"]).italic = True
+        subtitle.add_run(subject_line).italic = True
 
     meta_parts = [f"Max Marks: {_total_marks(paper)}"]
     duration = (paper.get("pattern") or {}).get("duration_minutes")
@@ -225,16 +276,32 @@ def _add_header(doc: Document, paper: dict) -> None:
     meta.alignment = WD_ALIGN_PARAGRAPH.CENTER
     meta.add_run("      ".join(meta_parts)).bold = True
 
-    name_line = doc.add_paragraph()
-    name_line.add_run("Name: ____________________________        Roll No.: ______________")
+    # A second meta line for whichever of date/class-division was filled
+    # in -- omitted entirely (no blank line) when neither was given.
+    extra_parts = []
+    if paper.get("exam_date"):
+        extra_parts.append(f"Date: {paper['exam_date']}")
+    if paper.get("class_division"):
+        extra_parts.append(f"Class/Division: {paper['class_division']}")
+    if extra_parts:
+        extra = doc.add_paragraph()
+        extra.alignment = WD_ALIGN_PARAGRAPH.CENTER
+        extra.add_run("      ".join(extra_parts)).bold = True
+
+    # Fix round 6, item 2: an answer key is for the teacher's own use,
+    # never filled in by a student -- a blank Name/Roll No. line on it
+    # makes no sense.
+    if kind != "answer_key":
+        name_line = doc.add_paragraph()
+        name_line.add_run("Name: ____________________________        Roll No.: ______________")
 
     doc.add_paragraph()
 
 
-def _add_general_instructions(doc: Document) -> None:
+def _add_general_instructions(doc: Document, paper_kind: str = "written") -> None:
     p = doc.add_paragraph()
     p.add_run("Instructions: ").bold = True
-    p.add_run(GENERAL_INSTRUCTIONS)
+    p.add_run(MCQ_GENERAL_INSTRUCTIONS if paper_kind == "mcq" else GENERAL_INSTRUCTIONS)
     doc.add_paragraph()
 
 
@@ -251,13 +318,34 @@ def _add_sections(doc: Document, paper: dict, kind: str) -> None:
         if not section_slots:
             continue
 
-        doc.add_heading(section_meta.get("title") or f"Section {section_meta['key']}", level=1)
+        heading = doc.add_heading(section_meta.get("title") or f"Section {section_meta['key']}", level=1)
+        heading.paragraph_format.keep_with_next = True
         instructions = section_meta.get("instructions")
         if instructions:
-            doc.add_paragraph().add_run(instructions).italic = True
+            instr_p = doc.add_paragraph()
+            instr_p.add_run(instructions).italic = True
+            instr_p.paragraph_format.keep_with_next = True
 
         for group in _group_slots(section_slots):
             _add_question_group(doc, group, kind)
+
+
+def _keep_block_together(paragraphs: list) -> None:
+    """
+    Fix round 6, item 1: every paragraph in `paragraphs` keeps its own
+    lines from splitting across a page break (keep_together), and every
+    one but the last also refuses to be separated from the paragraph
+    right after it (keep_with_next) -- so a question's text, its MCQ
+    options, and its teacher-only tag line always land on the same page
+    as each other, never split with the options stranded at the top of
+    the next one. The trailing blank spacer paragraph after a question is
+    deliberately never included here, so this never reaches across into
+    the NEXT question's own block.
+    """
+    for paragraph in paragraphs:
+        paragraph.paragraph_format.keep_together = True
+    for paragraph in paragraphs[:-1]:
+        paragraph.paragraph_format.keep_with_next = True
 
 
 def _add_question_group(doc: Document, group: list, kind: str) -> None:
@@ -268,14 +356,19 @@ def _add_question_group(doc: Document, group: list, kind: str) -> None:
 
     heading = doc.add_paragraph()
     heading.add_run(f"{number}. Answer EITHER (a) OR (b):").bold = True
+    # Keeps the heading itself from being stranded alone at the bottom of
+    # a page, separated from option (a) that follows it.
+    heading.paragraph_format.keep_with_next = True
     for slot in group:
         _add_single_question(doc, slot, f"({slot['option']})", kind, indent=True)
 
 
 def _add_single_question(doc: Document, slot: dict, label: str, kind: str, indent: bool) -> None:
     question = slot.get("question")
+    block_paragraphs = []
 
     p = doc.add_paragraph()
+    block_paragraphs.append(p)
     if indent:
         p.paragraph_format.left_indent = Cm(0.8)
     p.add_run(f"{label} ").bold = True
@@ -294,18 +387,21 @@ def _add_single_question(doc: Document, slot: dict, label: str, kind: str, inden
             letter = MCQ_LETTERS[idx] if idx < len(MCQ_LETTERS) else str(idx + 1)
             opt_p = doc.add_paragraph(f"{letter}. {option_text}")
             opt_p.paragraph_format.left_indent = option_indent
+            block_paragraphs.append(opt_p)
 
     if kind == "teacher" and question is not None:
         tag_p = doc.add_paragraph()
         if indent:
             tag_p.paragraph_format.left_indent = Cm(0.8)
         tag_run = tag_p.add_run(
-            f"[{slot['marks']} marks · {_level_label(question['bloom_level'])} · {_document_name(slot)}]"
+            f"[{_marks_word(slot['marks'])} · {_level_label(question['bloom_level'])} · {_document_name(slot)}]"
         )
         tag_run.font.size = TAG_FONT_SIZE
         tag_run.font.color.rgb = TAG_FONT_COLOR
         tag_run.italic = True
+        block_paragraphs.append(tag_p)
 
+    _keep_block_together(block_paragraphs)
     doc.add_paragraph()
 
 
@@ -315,26 +411,46 @@ def _add_single_question(doc: Document, slot: dict, label: str, kind: str, inden
 def _add_answer_key(doc: Document, paper: dict) -> None:
     doc.add_heading("Answer Key", level=1)
 
-    for group in _group_slots(paper.get("slots", [])):
-        for slot in group:
-            option_suffix = f" ({slot['option']})" if slot.get("option") else ""
-            question = slot.get("question")
+    # Fix round 6, item 2: grouped under the SAME Section A/B/C headings
+    # the question paper itself uses, rather than one flat list -- a
+    # teacher marking against this needs to find "Section B, question 3"
+    # as fast as the student found it on the paper.
+    slots_by_section = {}
+    for slot in paper.get("slots", []):
+        slots_by_section.setdefault(slot["section"], []).append(slot)
 
-            p = doc.add_paragraph()
-            p.add_run(f"{slot['number']}{option_suffix}. ").bold = True
+    for section_meta in (paper.get("pattern") or {}).get("sections", []):
+        section_slots = slots_by_section.get(section_meta["key"])
+        if not section_slots:
+            continue
 
-            if question is None:
-                p.add_run("[Question missing]").italic = True
+        heading = doc.add_heading(section_meta.get("title") or f"Section {section_meta['key']}", level=2)
+        heading.paragraph_format.keep_with_next = True
+
+        for group in _group_slots(section_slots):
+            for slot in group:
+                option_suffix = f" ({slot['option']})" if slot.get("option") else ""
+                question = slot.get("question")
+
+                p = doc.add_paragraph()
+                p.add_run(f"{slot['number']}{option_suffix}. ").bold = True
+
+                if question is None:
+                    p.add_run("[Question missing]").italic = True
+                    p.paragraph_format.keep_together = True
+                    doc.add_paragraph()
+                    continue
+
+                p.add_run(_answer_text(question))
+                block_paragraphs = [p]
+
+                for point in question.get("marking_scheme") or []:
+                    bullet = doc.add_paragraph(style="List Bullet")
+                    bullet.add_run(f"{point['point']} ({point['marks']})")
+                    block_paragraphs.append(bullet)
+
+                _keep_block_together(block_paragraphs)
                 doc.add_paragraph()
-                continue
-
-            p.add_run(_answer_text(question))
-
-            for point in question.get("marking_scheme") or []:
-                bullet = doc.add_paragraph(style="List Bullet")
-                bullet.add_run(f"{point['point']} ({point['marks']})")
-
-            doc.add_paragraph()
 
 
 def _answer_text(question: dict) -> str:
@@ -403,7 +519,8 @@ def _add_blueprint_page(doc: Document, paper: dict) -> None:
 
     note = doc.add_paragraph()
     note_run = note.add_run(
-        "Exact match isn't always possible because each question is worth fixed marks (2, 5 or 10)."
+        "Exact match isn't always possible because each question is worth fixed marks "
+        f"({_distinct_marks_each_phrase(paper)})."
     )
     note_run.italic = True
     note_run.font.size = TAG_FONT_SIZE
@@ -411,17 +528,33 @@ def _add_blueprint_page(doc: Document, paper: dict) -> None:
 
     doc.add_paragraph()
     doc.add_heading("Marks by document", level=2)
-    by_unit = (paper.get("blueprint_actual") or {}).get("by_unit") or {}
+    # Fix round 6, item 5: by_unit alone only counts the option that
+    # actually scores marks (either_or's option "a") -- a document used
+    # ONLY for either_or options could otherwise show 0 marks here even
+    # though two whole questions were written from it. by_unit_options_
+    # only (option "b" only) is shown alongside it when non-zero, so a
+    # paper that draws fairly on every document actually looks that way.
+    blueprint_actual = paper.get("blueprint_actual") or {}
+    by_unit = blueprint_actual.get("by_unit") or {}
+    by_unit_options_only = blueprint_actual.get("by_unit_options_only") or {}
     names = _document_names_by_id(paper)
+
+    all_unit_ids = list(by_unit.keys()) + [
+        uid for uid in by_unit_options_only if uid not in by_unit
+    ]
 
     unit_table = doc.add_table(rows=1, cols=2)
     unit_table.style = "Light Grid Accent 1"
     unit_header = unit_table.rows[0].cells
     unit_header[0].text, unit_header[1].text = "Document", "Marks"
-    for unit_id, marks in by_unit.items():
+    for unit_id in all_unit_ids:
         row = unit_table.add_row().cells
         row[0].text = names.get(str(unit_id), f"Document #{unit_id}")
-        row[1].text = _fmt_marks(marks)
+        marks_text = _fmt_marks(by_unit.get(unit_id, 0))
+        extra = by_unit_options_only.get(unit_id)
+        if extra:
+            marks_text += f" + {_fmt_marks(extra)} in options"
+        row[1].text = marks_text
 
     warnings = paper.get("warnings") or []
     if warnings:

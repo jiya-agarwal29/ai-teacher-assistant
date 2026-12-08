@@ -707,10 +707,12 @@ export const api = {
     status: (id) => request(`/papers/${id}/status`),
 
     /**
-     * POST /papers {title, subject?, pattern_key|pattern, bloom_preset|
+     * POST /papers {title, subject?, subject_code?, exam_date?,
+     * class_division?, institution?, pattern_key|pattern, bloom_preset|
      * bloom_targets, book_ids, duration_minutes?, unit_weighting?,
      * unit_weights?} -- plans the paper (no AI call yet); returns the same
-     * shape as get(id), status "draft".
+     * shape as get(id), status "draft". The header fields (Fix round 6,
+     * item 4) are all optional and print in the Word export only when set.
      */
     create: (body) => request('/papers', {
       method: 'POST',
@@ -719,7 +721,8 @@ export const api = {
     }),
 
     /**
-     * PATCH /papers/{id} {title?, subject?, duration_minutes?}
+     * PATCH /papers/{id} {title?, subject?, subject_code?, exam_date?,
+     * class_division?, institution?, duration_minutes?}
      */
     update: (id, body) => request(`/papers/${id}`, {
       method: 'PATCH',

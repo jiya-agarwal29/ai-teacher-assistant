@@ -95,7 +95,11 @@ function defaultCustomSection(idx) {
     num_questions: 5,
     marks_each: 2,
     choice: 'none',
-    attempt: 4
+    attempt: 4,
+    // Fix round 6, item 9: optional -- pins this section's questions to
+    // one syllabus unit of its source document(s) when set.
+    unit_hint: '',
+    co_hint: ''
   };
 }
 
@@ -107,6 +111,11 @@ export default function PaperNew() {
 
   const [title, setTitle] = useState('');
   const [subject, setSubject] = useState('');
+  // Fix round 6, item 4: all optional header fields.
+  const [subjectCode, setSubjectCode] = useState('');
+  const [examDate, setExamDate] = useState('');
+  const [classDivision, setClassDivision] = useState('');
+  const [institution, setInstitution] = useState('');
 
   const [patternChoice, setPatternChoice] = useState('mid_sem_50');
   const [customSections, setCustomSections] = useState([defaultCustomSection(0), defaultCustomSection(1)]);
@@ -114,8 +123,21 @@ export default function PaperNew() {
   const [importingPattern, setImportingPattern] = useState(false);
   const [importError, setImportError] = useState('');
   const [oldPaperBloomMix, setOldPaperBloomMix] = useState(null);
+  // Fix round 6, item 8: the old paper's own printed Max Marks, shown next
+  // to the layout actually built from it -- a mismatch (e.g. template says
+  // 30, this layout totals 25) usually means a mis-read section.
+  const [oldPaperDetectedTotalMarks, setOldPaperDetectedTotalMarks] = useState(null);
 
-  const [bloomChoice, setBloomChoice] = useState('balanced');
+  // Fix round 6, item 6: an MCQ pattern (e.g. "MCQ Test (30 marks)")
+  // starts with the "MCQ-friendly" Bloom's preset instead of "Balanced"
+  // -- "Balanced" targets Evaluate/Create, which no MCQ paper can ever
+  // reach, producing 2-3 "can't be met" warnings on every MCQ paper by
+  // default. null here means "the teacher hasn't picked a preset
+  // themselves yet" -- the default below is derived live from the
+  // current pattern instead of synced in with an effect, so switching
+  // pattern keeps adjusting it right up until an explicit click sets a
+  // real value, which then sticks regardless of pattern changes after.
+  const [bloomChoice, setBloomChoiceExplicit] = useState(null);
   const [customBloomTargets, setCustomBloomTargets] = useState({});
 
   const [books, setBooks] = useState([]);
@@ -161,6 +183,17 @@ export default function PaperNew() {
     return () => { ignore = true; };
   }, []);
 
+  // Fix round 6, item 6: computed live from the current pattern, not
+  // synced in via an effect -- bloomChoice stays null until the teacher
+  // actually clicks a preset.
+  const isMcqPattern = patternChoice !== 'custom'
+    && patternsData?.patterns.find((p) => p.key === patternChoice)?.paper_kind === 'mcq';
+  const effectiveBloomChoice = bloomChoice ?? (isMcqPattern ? 'mcq_friendly' : 'balanced');
+
+  const handleBloomChoiceClick = (key) => {
+    setBloomChoiceExplicit(key);
+  };
+
   const toggleBook = (id) => {
     setBookIds((prev) => (prev.includes(id) ? prev.filter((b) => b !== id) : [...prev, id]));
   };
@@ -192,10 +225,17 @@ export default function PaperNew() {
         num_questions: s.num_questions,
         marks_each: s.marks_each,
         choice: s.choice,
-        attempt: s.attempt || 4
+        attempt: s.attempt || 4,
+        // Fix round 6, item 9: carries the old paper's own per-question
+        // Unit/CO columns through, rolled up to one hint per section.
+        unit_hint: s.unit_hint || '',
+        co_hint: s.co_hint || ''
       })));
       setPatternChoice('custom');
       setOldPaperBloomMix(data.bloom_mix || null);
+      setOldPaperDetectedTotalMarks(
+        data.detected_total_marks != null ? Number(data.detected_total_marks) : null
+      );
     } catch (err) {
       setImportError(err.message || 'Could not read this file.');
     } finally {
@@ -231,13 +271,17 @@ export default function PaperNew() {
         return;
       }
     }
-    if (bloomChoice === 'custom' && Math.round(customBloomTotal) !== 100) {
+    if (effectiveBloomChoice === 'custom' && Math.round(customBloomTotal) !== 100) {
       setFormError("Custom Bloom's mix must add up to exactly 100.");
       return;
     }
 
     const body = { title: title.trim(), book_ids: bookIds };
     if (subject.trim()) body.subject = subject.trim();
+    if (subjectCode.trim()) body.subject_code = subjectCode.trim();
+    if (examDate.trim()) body.exam_date = examDate.trim();
+    if (classDivision.trim()) body.class_division = classDivision.trim();
+    if (institution.trim()) body.institution = institution.trim();
 
     if (patternChoice === 'custom') {
       body.pattern = {
@@ -252,17 +296,19 @@ export default function PaperNew() {
           marks_each: Number(s.marks_each),
           num_questions: Number(s.num_questions),
           choice: s.choice,
-          attempt: s.choice === 'any_n' ? Number(s.attempt) : null
+          attempt: s.choice === 'any_n' ? Number(s.attempt) : null,
+          unit_hint: s.unit_hint?.trim() || null,
+          co_hint: s.co_hint?.trim() || null
         }))
       };
     } else {
       body.pattern_key = patternChoice;
     }
 
-    if (bloomChoice === 'custom') {
+    if (effectiveBloomChoice === 'custom') {
       body.bloom_targets = customBloomTargets;
     } else {
-      body.bloom_preset = bloomChoice;
+      body.bloom_preset = effectiveBloomChoice;
     }
 
     setCreating(true);
@@ -390,6 +436,50 @@ export default function PaperNew() {
               placeholder="e.g. Computer Networks"
               className={inputClass}
             />
+          </div>
+          {/* Fix round 6, item 4: all optional -- printed in the Word
+              header only when filled in, left out entirely otherwise. */}
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+            <div>
+              <label className="text-[10px] font-bold text-slate-400 dark:text-slate-500 uppercase tracking-wider block mb-1.5">Subject code (optional)</label>
+              <input
+                type="text"
+                value={subjectCode}
+                onChange={(e) => setSubjectCode(e.target.value)}
+                placeholder="e.g. CS301"
+                className={inputClass}
+              />
+            </div>
+            <div>
+              <label className="text-[10px] font-bold text-slate-400 dark:text-slate-500 uppercase tracking-wider block mb-1.5">Date (optional)</label>
+              <input
+                type="text"
+                value={examDate}
+                onChange={(e) => setExamDate(e.target.value)}
+                placeholder="e.g. 14 March 2026"
+                className={inputClass}
+              />
+            </div>
+            <div>
+              <label className="text-[10px] font-bold text-slate-400 dark:text-slate-500 uppercase tracking-wider block mb-1.5">Class / Division (optional)</label>
+              <input
+                type="text"
+                value={classDivision}
+                onChange={(e) => setClassDivision(e.target.value)}
+                placeholder="e.g. III B.Tech CSE - A"
+                className={inputClass}
+              />
+            </div>
+            <div>
+              <label className="text-[10px] font-bold text-slate-400 dark:text-slate-500 uppercase tracking-wider block mb-1.5">Institution (optional)</label>
+              <input
+                type="text"
+                value={institution}
+                onChange={(e) => setInstitution(e.target.value)}
+                placeholder="e.g. Example Institute of Technology"
+                className={inputClass}
+              />
+            </div>
           </div>
         </div>
 
@@ -522,6 +612,23 @@ export default function PaperNew() {
                     placeholder="Instructions (optional -- auto-generated if left blank)"
                     className={inputClass}
                   />
+                  <div className="grid grid-cols-2 gap-2.5">
+                    <input
+                      type="text"
+                      value={s.unit_hint || ''}
+                      onChange={(e) => updateCustomSection(idx, 'unit_hint', e.target.value)}
+                      placeholder="Unit (optional, e.g. Unit 2)"
+                      title="Pin this section to one syllabus unit of its source document(s)"
+                      className={inputClass}
+                    />
+                    <input
+                      type="text"
+                      value={s.co_hint || ''}
+                      onChange={(e) => updateCustomSection(idx, 'co_hint', e.target.value)}
+                      placeholder="CO (optional, e.g. CO3)"
+                      className={inputClass}
+                    />
+                  </div>
                   {customSectionErrors[idx] && (
                     <p className="text-[10px] font-semibold text-rose-500">{customSectionErrors[idx]}</p>
                   )}
@@ -537,6 +644,12 @@ export default function PaperNew() {
                 </button>
                 <span className="text-[11px] font-bold text-slate-500 dark:text-slate-400">
                   Total: {customSectionsTotalMarks(customSections)} marks
+                  {oldPaperDetectedTotalMarks != null
+                    && oldPaperDetectedTotalMarks !== customSectionsTotalMarks(customSections) && (
+                    <span className="text-amber-500 font-semibold">
+                      {' '}(old paper&apos;s Max Marks: {oldPaperDetectedTotalMarks})
+                    </span>
+                  )}
                 </span>
               </div>
             </div>
@@ -580,12 +693,12 @@ export default function PaperNew() {
             <div className="space-y-4">
               <div className="flex flex-wrap gap-2">
                 {patternsData && Object.keys(patternsData.bloom_presets).map((key) => {
-                  const active = bloomChoice === key;
+                  const active = effectiveBloomChoice === key;
                   return (
                     <button
                       key={key}
                       type="button"
-                      onClick={() => setBloomChoice(key)}
+                      onClick={() => handleBloomChoiceClick(key)}
                       className={`px-3.5 py-1.5 rounded-full text-[10px] font-bold border transition-all ${
                         active
                           ? 'bg-violet-600 text-white border-violet-600'
@@ -598,9 +711,9 @@ export default function PaperNew() {
                 })}
                 <button
                   type="button"
-                  onClick={() => setBloomChoice('custom')}
+                  onClick={() => handleBloomChoiceClick('custom')}
                   className={`px-3.5 py-1.5 rounded-full text-[10px] font-bold border transition-all ${
-                    bloomChoice === 'custom'
+                    effectiveBloomChoice === 'custom'
                       ? 'bg-violet-600 text-white border-violet-600'
                       : 'border-slate-200 dark:border-slate-800 text-slate-500 dark:text-slate-400 hover:bg-slate-50 dark:hover:bg-slate-800/30'
                   }`}
@@ -609,7 +722,7 @@ export default function PaperNew() {
                 </button>
               </div>
 
-              {bloomChoice === 'custom' && (
+              {effectiveBloomChoice === 'custom' && (
                 <div className="space-y-3">
                   <div className="grid grid-cols-2 sm:grid-cols-3 gap-3">
                     {bloomLevels.map((lvl) => {

@@ -36,6 +36,17 @@ class Section:
     num_questions: int
     choice: str = "none"          # "none" | "any_n" | "either_or"
     attempt: int = None           # only meaningful when choice == "any_n"
+    # Fix round 6, item 9: an optional teacher-set (or old-paper-import-
+    # derived) hint pinning this section to one syllabus unit/CO. unit_hint
+    # is matched against a source document's own detected Page.unit_label
+    # (document_parsers.detect_unit_label) when picking what to ground this
+    # section's questions in -- a document with no detected units, or no
+    # pages matching this hint, just falls back to the normal unweighted
+    # pick. co_hint has no effect on generation (there's no per-page CO
+    # data to match it against) -- it's carried through purely so the
+    # teacher's own Course Outcome labelling survives an import/edit.
+    unit_hint: str = None
+    co_hint: str = None
 
 
 @dataclass(frozen=True)
@@ -248,9 +259,28 @@ def _marks_band(marks: int) -> str:
     return "high"
 
 
-def levels_allowed_for_marks(marks: int) -> list:
-    """The Bloom levels a question worth `marks` marks is allowed to test."""
-    return list(_LEVELS_BY_MARKS_BAND[_marks_band(marks)])
+def levels_allowed_for_marks(marks: int, paper_kind: str = "written") -> list:
+    """
+    The Bloom levels a question worth `marks` marks is allowed to test.
+
+    Fix round 6, item 6: an MCQ paper (`paper_kind == "mcq"`) ALSO allows
+    Analyze at the "low" (1-2 mark) band -- a well-written single-best-
+    answer MCQ can genuinely test analysis (e.g. "which option best
+    explains why X causes Y"), and bloom.py's own type list already
+    allows "mcq" at Analyze; the marks-band restriction below exists to
+    keep a WRITTEN 1-2 mark slot to recall/understanding/simple
+    application, since a real analysis answer needs room to show
+    working -- a constraint that doesn't apply to clicking one option.
+    Every MCQ-paper section is capped at marks_each<=2 by validate_
+    pattern, so without this, Analyze could never appear on an MCQ paper
+    at all (its question_types does include "mcq", but the level is
+    never even reached: it's excluded by THIS band lookup before that
+    type check ever runs).
+    """
+    levels = list(_LEVELS_BY_MARKS_BAND[_marks_band(marks)])
+    if paper_kind == "mcq" and _marks_band(marks) == "low" and "analyze" not in levels:
+        levels.append("analyze")
+    return levels
 
 
 def allowed_types_for_slot(level_key: str, marks: int, paper_kind: str = "written") -> list:
@@ -305,7 +335,7 @@ def _group_marks(group: list) -> int:
 def _eligible_levels_for_group(group: list, paper_kind: str) -> list:
     marks = _group_marks(group)
     return [
-        level for level in levels_allowed_for_marks(marks)
+        level for level in levels_allowed_for_marks(marks, paper_kind)
         if allowed_types_for_slot(level, marks, paper_kind)
     ]
 
@@ -373,7 +403,7 @@ def _assign_coverage(groups: list, group_eligibility: list, bloom_targets: dict)
 def _impossibility_reason(level_key: str, paper_kind: str) -> str:
     bands = [
         band_label for band_label, sample_marks in (("1-2 mark", 2), ("3-6 mark", 5), ("7+ mark", 8))
-        if level_key in levels_allowed_for_marks(sample_marks)
+        if level_key in levels_allowed_for_marks(sample_marks, paper_kind)
     ]
     if paper_kind == "mcq" and "mcq" not in bloom.get_level(level_key).question_types:
         return "MCQ papers don't allow this level"
