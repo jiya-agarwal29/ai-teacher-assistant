@@ -13,7 +13,7 @@ on:
 jobs:
   smoke-test:
     name: Smoke test production
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v6
 
@@ -22,8 +22,10 @@ jobs:
         with:
           # Matches backend/.python-version -- scripts/smoke_test.py only
           # uses the standard library (see its own docstring), so there is
-          # nothing to `pip install` here.
-          python-version: "3.12.10"
+          # nothing to `pip install` here. Major.minor only (not an exact
+          # patch) so a new patch release doesn't go missing from a runner
+          # image again.
+          python-version: "3.12"
 
       # SMOKE_PASSWORD only ever exists as this step's own env var -- never
       # echoed, never part of a command line. The script itself exits with
