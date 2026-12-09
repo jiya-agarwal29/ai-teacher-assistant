@@ -3389,9 +3389,7 @@ def test_generate_quiz_top_up_fills_a_missing_level(client, phase4b_headers, mon
             classifier_call["n"] += 1
             # Whatever batch gets sent, the checker agrees with it -- this
             # test is only about the top-up mechanics, not mismatches.
-            if classifier_call["n"] == 1:
-                return {"items": [{"id": i, "level": q["bloom_level"]} for i, q in enumerate(initial, start=1)]}
-            return {"items": [{"id": i, "level": q["bloom_level"]} for i, q in enumerate(topped_up, start=1)]}
+            return {"items": [{"id": i, "level": q["bloom_level"]} for i, q in enumerate(initial, start=1)]}
 
         quiz_call["n"] += 1
         if quiz_call["n"] == 1:
@@ -3410,10 +3408,17 @@ def test_generate_quiz_top_up_fills_a_missing_level(client, phase4b_headers, mon
     assert len(data["questions"]) == 4
     assert data["level_counts"] == {"remember": 1, "understand": 1, "apply": 1, "analyze": 1}
     assert data["warnings"] == []
-    assert all(q["bloom_check"] == "verified" for q in data["questions"])
+    # Fix round 7b, item 2: the main batch (checked before top-up even
+    # happens) is "verified" -- the topped-up "analyze" question itself
+    # is left "unchecked" (no second check cascade just for it anymore).
+    by_level = {q["bloom_level"]: q for q in data["questions"]}
+    assert by_level["remember"]["bloom_check"] == "verified"
+    assert by_level["understand"]["bloom_check"] == "verified"
+    assert by_level["apply"]["bloom_check"] == "verified"
+    assert by_level["analyze"]["bloom_check"] == "unchecked"
 
     assert quiz_call["n"] == 2  # the main batch + exactly one top-up call
-    assert classifier_call["n"] == 2  # the main check + checking the topped-up question
+    assert classifier_call["n"] == 1  # the main check only -- top-up is never separately checked
     assert "write exactly 1 question(s) at this level" in captured_topup_prompt["text"]
     assert "Analyze" in captured_topup_prompt["text"]
     assert "Remember" not in captured_topup_prompt["text"]  # only the missing level was asked for
@@ -3494,6 +3499,54 @@ def test_generate_quiz_no_top_up_call_when_nothing_is_missing(client, phase4b_he
     assert len(data["questions"]) == 3
     assert data["warnings"] == []
     assert quiz_call["n"] == 1  # no top-up call -- every requested level was already filled
+
+    client.delete(f"/books/{book_id}", headers=headers)
+
+
+# --- Fix round 7b, item 1: step timing + AI call count, logged once per
+# quiz generation -- never the question/answer text itself, never a
+# secret, just the topic and a handful of durations/counts. ---
+def test_generate_quiz_logs_step_timing_and_ai_call_count(client, phase4b_headers, monkeypatch, caplog):
+    import logging
+    import llm as llm_module
+    import main as main_module
+
+    headers = phase4b_headers
+    main.limiter.reset()
+    book_id = _upload_water_cycle_doc(client, headers, "bloom_timing_log.txt")
+
+    full_batch = [
+        _bloom_fix_question(1, "true_false", "remember", "True or False: heat causes evaporation.", "A"),
+        _bloom_fix_question(2, "short_answer", "understand", "Explain condensation in your own words.", "Water vapor cools into droplets."),
+        _bloom_fix_question(3, "scenario", "apply", "A hiker sees clouds. Apply the water cycle to explain why.", "Condensation is occurring."),
+    ]
+
+    def fake_generate_json(prompt, schema, system=None):
+        if schema is main_module.CLASSIFIER_SCHEMA:
+            return {"items": [{"id": i, "level": q["bloom_level"]} for i, q in enumerate(full_batch, start=1)]}
+        return {"questions": full_batch}
+
+    monkeypatch.setattr(llm_module, "generate_json", fake_generate_json)
+
+    with caplog.at_level(logging.INFO, logger="main"):
+        res = client.get(
+            "/generate-quiz", headers=headers,
+            params={"topic": "water cycle", "levels": "remember,understand,apply", "count": 3}
+        )
+    assert res.status_code == 200
+
+    timing_logs = [r.getMessage() for r in caplog.records if "retrieval=" in r.getMessage()]
+    assert len(timing_logs) == 1
+    message = timing_logs[0]
+    assert "water cycle" in message
+    assert "questions=3" in message
+    for field in ("retrieval=", "relevance=", "generate=", "check=", "dedup=", "topup=", "save=", "total="):
+        assert field in message
+    # One generation call + one classifier check call -- no question or
+    # answer text anywhere in the log line.
+    assert "ai_calls=2" in message
+    assert "heat causes evaporation" not in message
+    assert "Water vapor cools" not in message
 
     client.delete(f"/books/{book_id}", headers=headers)
 
@@ -4296,22 +4349,49 @@ def test_questions_summary_counts(client, phase4d_headers, monkeypatch):
     main.limiter.reset()
     book_id = _upload_water_cycle_doc(client, headers, "regen_summary.txt")
 
-    seed = [
-        _bloom_fix_question(1, "true_false", "remember", "Summary remember question.", "A"),
-        _bloom_fix_question(2, "short_answer", "understand", "Summary understand question.", "Summary understand answer."),
-        _bloom_fix_question(3, "scenario", "apply", "Summary apply question.", "Summary apply answer."),
+    # Fix round 7b: distinct phrasing per question -- the original seed
+    # here ("Summary remember/understand/apply question.") all shared
+    # enough words (jaccard=0.5, exactly the near-duplicate threshold) to
+    # get dropped by _drop_near_duplicates as a three-way near-duplicate,
+    # which only ended up "flagged" (rather than silently dropped and
+    # topped up) by coincidence, via the top-up's own separate check
+    # cascade -- a cascade round 7b, item 2 deliberately removed (topped-
+    # up questions are now left "unchecked" instead). Reusing the same
+    # non-colliding wording as test_generate_quiz_mismatch_regenerates_
+    # once_then_flags_remaining keeps this test about /questions/summary's
+    # own counting, not an accidental near-duplicate interaction.
+    initial = [
+        _bloom_fix_question(1, "true_false", "remember", "True or False: heat causes evaporation.", "A"),
+        _bloom_fix_question(2, "short_answer", "understand", "Explain condensation in your own words.", "Water vapor cools into droplets."),
+        _bloom_fix_question(
+            3, "scenario", "apply",
+            "A hiker sees clouds. Apply the water cycle to explain why.", "Condensation is occurring."
+        ),
     ]
+    regenerated_apply = _bloom_fix_question(
+        10, "scenario", "apply",
+        "A farmer wants to use the water cycle to plan irrigation. How would they apply it?",
+        "They would track evaporation and precipitation patterns."
+    )
+
+    quiz_call = {"n": 0}
 
     def fake_generate_json(prompt, schema, system=None):
         if schema is main_module.CLASSIFIER_SCHEMA:
-            # Disagrees on the "apply" one -- after the regen-on-mismatch
-            # attempt (which gets the same fixed seed back) it stays flagged.
-            return {"items": [
-                {"id": 1, "level": "remember"},
-                {"id": 2, "level": "understand"},
-                {"id": 3, "level": "create"},
-            ]}
-        return {"questions": seed}
+            # Disagrees on the "apply" one both times -- stays flagged
+            # after the one regeneration attempt.
+            if quiz_call["n"] == 1:
+                return {"items": [
+                    {"id": 1, "level": "remember"},
+                    {"id": 2, "level": "understand"},
+                    {"id": 3, "level": "create"},
+                ]}
+            return {"items": [{"id": 1, "level": "create"}]}
+
+        quiz_call["n"] += 1
+        if quiz_call["n"] == 1:
+            return {"questions": initial}
+        return {"questions": [regenerated_apply]}
 
     monkeypatch.setattr(llm_module, "generate_json", fake_generate_json)
 

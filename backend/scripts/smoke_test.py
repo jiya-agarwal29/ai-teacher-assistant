@@ -39,6 +39,13 @@ import uuid
 SMOKE_USERNAME = "smoke_test_bot"
 PING_TIMEOUT_SECONDS = 120
 DEFAULT_TIMEOUT_SECONDS = 30
+# Fix round 7b: a quiz goes through retrieval, generation, a Bloom-level
+# check, a near-duplicate embedding check, and possibly one regeneration
+# or top-up pass -- slower than the other steps even after round 7b's own
+# speed-up, so it gets a longer timeout of its own instead of sharing the
+# other steps' DEFAULT_TIMEOUT_SECONDS (a slow-but-working quiz must not
+# fail this otherwise-healthy keep-alive check).
+QUIZ_TIMEOUT_SECONDS = 90
 POLL_READY_TIMEOUT_SECONDS = 180
 POLL_INTERVAL_SECONDS = 3
 
@@ -240,7 +247,7 @@ class SmokeTest:
     def step_quiz(self):
         status, body = http_request(
             "GET", f"{self.api_base}/generate-quiz?topic=photosynthesis&count=3",
-            headers=self.auth_headers(),
+            headers=self.auth_headers(), timeout=QUIZ_TIMEOUT_SECONDS,
         )
         if status != 200:
             raise StepFailed(f"GET /generate-quiz returned {status}: {body}")

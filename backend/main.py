@@ -4,6 +4,7 @@ import logging
 import mimetypes
 import os
 import re
+import threading
 import time
 from collections import Counter
 from contextlib import asynccontextmanager
@@ -845,6 +846,34 @@ CHECKER_DIRECT_ANSWER_RULE = (
 )
 
 
+# Fix round 7b, item 1: a thread-local counter (FastAPI runs each sync
+# request on its own worker thread) so /generate-quiz can report exactly
+# how many times its own pipeline asked Gemini for something in that one
+# request -- used only for the timing/diagnostic log at the end of
+# generate_ai_quiz, never returned to the client or used for any decision.
+_ai_call_counter = threading.local()
+
+
+def _reset_ai_call_counter() -> None:
+    _ai_call_counter.value = 0
+
+
+def _ai_call_count() -> int:
+    return getattr(_ai_call_counter, "value", 0)
+
+
+def _counted_generate_json(prompt: str, schema: dict) -> dict:
+    """
+    Thin wrapper around llm.generate_json that also bumps _ai_call_counter --
+    counted on every attempt, success or failure, since a call that raised
+    llm.LLMUnavailableError still spent a real round trip's worth of time.
+    """
+    try:
+        return llm.generate_json(prompt, schema=schema)
+    finally:
+        _ai_call_counter.value = _ai_call_count() + 1
+
+
 def _classify_questions_with_gemini(question_texts: list, top_pages=None):
     """
     Asks Gemini to classify each question's Bloom level independently, from
@@ -885,7 +914,7 @@ def _classify_questions_with_gemini(question_texts: list, top_pages=None):
         f"{sources_block}\n\n"
         f"Questions:\n{numbered}"
     )
-    result = llm.generate_json(prompt, schema=CLASSIFIER_SCHEMA)
+    result = _counted_generate_json(prompt, schema=CLASSIFIER_SCHEMA)
 
     if not isinstance(result, dict):
         return None, None
@@ -934,7 +963,7 @@ def _generate_and_validate_questions(
         topic, top_pages, level_counts, recent_questions, marks_by_level, paper_kind, avoid_verbs
     )
     schema = PAPER_QUIZ_SCHEMA if marks_by_level else QUIZ_SCHEMA
-    result = llm.generate_json(prompt, schema=schema)
+    result = _counted_generate_json(prompt, schema=schema)
     raw_questions = result.get("questions", []) if isinstance(result, dict) else []
     return _validate_quiz_questions(
         raw_questions, len(top_pages), list(level_counts.keys()), drop_log, marks_by_level, paper_kind
@@ -1406,7 +1435,7 @@ def _run_quality_check(questions: list, top_pages):
     callers decide how to handle it (same contract the old classifier/
     answer-key checks had separately).
     """
-    result = llm.generate_json(_build_quality_check_prompt(questions, top_pages), schema=QUALITY_CHECK_SCHEMA)
+    result = _counted_generate_json(_build_quality_check_prompt(questions, top_pages), schema=QUALITY_CHECK_SCHEMA)
     if not isinstance(result, dict):
         return None
     raw_items = result.get("items")
@@ -3328,7 +3357,7 @@ def _generate_quiz_with_gemini(
 
 def _top_up_missing_levels(
     questions: list, topic: str, top_pages, level_counts: dict, drop_log: list = None, recent_questions: list = None,
-    marks_by_level: dict = None, paper_kind: str = "written"
+    marks_by_level: dict = None, paper_kind: str = "written", skip_check: bool = False
 ) -> tuple:
     """
     Compares what actually survived validation/checking against what was
@@ -3344,6 +3373,16 @@ def _top_up_missing_levels(
     `marks_by_level`/`paper_kind` (Phase 5B exam papers only): forwarded to
     both the top-up generation and its own Bloom check, so topped-up
     questions still carry marks/marking_scheme.
+
+    `skip_check` (Fix round 7b, item 2 -- the plain Quiz Builder only):
+    skips this function's own check-regen-recheck cascade on the topped-up
+    slots entirely, leaving them bloom_check="unchecked"/detected_level=
+    None instead (the same status the local hybrid fallback already uses
+    for "no independent check ran") -- a top-up is already a second
+    attempt at slots the first attempt couldn't fill; this caps the whole
+    quiz to at most one check-and-regenerate cascade (the one the caller
+    already ran on the main batch, before top-up) instead of a second,
+    separate cascade just for a handful of top-up slots.
     """
     actual_counts = Counter(q["bloom_level"] for q in questions)
     missing_counts = {
@@ -3364,10 +3403,15 @@ def _top_up_missing_levels(
 
     # Fix round 5 follow-up, item 1: a paper top-up (marks_by_level given)
     # uses the merged quality+level check, so its own freshly regenerated
-    # candidates get an answer-key check too -- the plain Quiz Builder's
-    # top-up (marks_by_level is None there) keeps the classifier-only
-    # check, since it never had an answer-key check to merge with.
-    if marks_by_level:
+    # candidates get an answer-key check too. Fix round 7b, item 2: the
+    # plain Quiz Builder's top-up (marks_by_level is None, skip_check=True)
+    # skips checking here entirely -- see this function's own docstring.
+    if skip_check:
+        for q in topped_up:
+            q["bloom_check"] = "unchecked"
+            q["detected_level"] = None
+            q["reused_example"] = False
+    elif marks_by_level:
         topped_up = _check_quality_and_bloom_levels(
             topped_up, topic, top_pages, drop_log, recent_questions, marks_by_level, paper_kind
         )
@@ -3650,13 +3694,24 @@ def generate_ai_quiz(
             "warnings": []
         }
 
+    # Fix round 7b, item 1: step timing + AI call count, logged once at the
+    # end -- topic only (never question/answer text, never a secret), same
+    # spirit as /chat's own retrieval=/generate= timing log.
+    _reset_ai_call_counter()
+    quiz_started_at = time.perf_counter()
+
+    retrieval_started_at = time.perf_counter()
     top_pages = _retrieve_or_503(
         db, current_user.id, topic, top_k=5, apply_threshold=True, book_ids=requested_book_ids
     )
+    retrieval_seconds = time.perf_counter() - retrieval_started_at
 
     # Relevance checking using both cosine similarity and lexical overlap
+    relevance_started_at = time.perf_counter()
     temp_context = " ".join([page.content for _, page in top_pages])
-    if not top_pages or not check_context_relevance(topic, temp_context, top_pages[0][0]):
+    is_relevant = top_pages and check_context_relevance(topic, temp_context, top_pages[0][0])
+    relevance_seconds = time.perf_counter() - relevance_started_at
+    if not is_relevant:
         return {
             "topic": topic,
             "quiz": "Not enough information found in uploaded documents.",
@@ -3671,6 +3726,7 @@ def generate_ai_quiz(
     warnings = []
     recent_questions = _recent_question_texts(db, current_user.id, topic)
 
+    generation_started_at = time.perf_counter()
     try:
         questions = _generate_quiz_with_gemini(topic, top_pages, level_counts, drop_log, recent_questions)
     except NotImplementedError:
@@ -3679,6 +3735,11 @@ def generate_ai_quiz(
         questions = None
     except llm.LLMUnavailableError:
         raise HTTPException(status_code=503, detail=AI_BUSY_DETAIL)
+    generation_seconds = time.perf_counter() - generation_started_at
+
+    dedup_seconds = 0.0
+    topup_seconds = 0.0
+    check_seconds = 0.0
 
     if questions is None:
         # Fewer than 3 valid AI questions (or LLM_PROVIDER=local): fall back
@@ -3695,11 +3756,30 @@ def generate_ai_quiz(
             q["bloom_check"] = "unchecked"
             q["detected_level"] = None
     else:
+        check_started_at = time.perf_counter()
         questions = _check_and_fix_bloom_levels(questions, topic, top_pages, drop_log, recent_questions)
+        check_seconds = time.perf_counter() - check_started_at
+
+        dedup_started_at = time.perf_counter()
         questions = _drop_near_duplicates(questions, drop_log)
+        dedup_seconds = time.perf_counter() - dedup_started_at
+
+        # Fix round 7b, item 2: skip_check=True -- a missing level's top-up
+        # batch used to go through this exact same check-regenerate-recheck
+        # cascade AGAIN, just for those slots (up to 3 more AI calls on top
+        # of the check above). A top-up is already the SECOND attempt at
+        # those slots (the first attempt's questions were dropped/missing
+        # for a reason); regenerating indefinitely to chase a perfect Bloom
+        # match on top of that isn't worth another whole cascade of calls
+        # for a handful of slots -- so topped-up questions are now left
+        # bloom_check="unchecked" (same status the local hybrid fallback
+        # above already uses for "no independent check ran") instead.
+        topup_started_at = time.perf_counter()
         questions, warnings = _top_up_missing_levels(
-            questions, topic, top_pages, level_counts, drop_log, recent_questions
+            questions, topic, top_pages, level_counts, drop_log, recent_questions, skip_check=True
         )
+        topup_seconds = time.perf_counter() - topup_started_at
+
         quiz_text = format_quiz_text(questions)
 
     if drop_log:
@@ -3709,13 +3789,23 @@ def generate_ai_quiz(
             topic, "; ".join(f"dropped {count}: {reason}" for reason, count in reason_counts.items())
         )
 
+    save_started_at = time.perf_counter()
     response_questions = _save_generated_questions(db, current_user.id, topic, questions, top_pages)
+    save_seconds = time.perf_counter() - save_started_at
 
     actual_level_counts = {}
     for q in questions:
         actual_level_counts[q["bloom_level"]] = actual_level_counts.get(q["bloom_level"], 0) + 1
 
     _log_activity(db, current_user.id, "quiz_generated")
+
+    total_seconds = time.perf_counter() - quiz_started_at
+    logger.info(
+        "Quiz generation for topic '%s': questions=%d retrieval=%.2fs relevance=%.2fs generate=%.2fs "
+        "check=%.2fs dedup=%.2fs topup=%.2fs save=%.2fs total=%.2fs ai_calls=%d",
+        topic, len(questions), retrieval_seconds, relevance_seconds, generation_seconds,
+        check_seconds, dedup_seconds, topup_seconds, save_seconds, total_seconds, _ai_call_count()
+    )
 
     return {
         "topic": topic,

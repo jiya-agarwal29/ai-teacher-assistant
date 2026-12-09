@@ -4,6 +4,8 @@ _validate_quiz_questions(). Pure validation logic, no network calls
 (real or mocked) needed. The full generate-retry-then-fallback-then-check
 flow is covered separately in test_api.py, since that needs the live route.
 """
+import pytest
+
 import bloom
 import main
 
@@ -384,3 +386,103 @@ def test_filter_grounded_keeps_everything_when_all_grounded():
         "correctAnswer": "Transmission errors.", "source_index": 1
     }
     assert main._filter_grounded([q], slot_windows) == [q]
+
+
+# -----------------------------
+# Fix round 7b, item 1: the AI-call counter used for the quiz timing log
+# -----------------------------
+def test_ai_call_counter_starts_at_zero_after_reset():
+    main._reset_ai_call_counter()
+    assert main._ai_call_count() == 0
+
+
+def test_counted_generate_json_increments_on_success(monkeypatch):
+    import llm as llm_module
+
+    monkeypatch.setattr(llm_module, "generate_json", lambda prompt, schema, system=None: {"ok": True})
+
+    main._reset_ai_call_counter()
+    main._counted_generate_json("a prompt", schema={})
+    main._counted_generate_json("another prompt", schema={})
+
+    assert main._ai_call_count() == 2
+
+
+def test_counted_generate_json_increments_even_when_the_call_fails(monkeypatch):
+    import llm as llm_module
+
+    def fake_generate_json(prompt, schema, system=None):
+        raise llm_module.LLMUnavailableError("busy")
+
+    monkeypatch.setattr(llm_module, "generate_json", fake_generate_json)
+
+    main._reset_ai_call_counter()
+    with pytest.raises(llm_module.LLMUnavailableError):
+        main._counted_generate_json("a prompt", schema={})
+
+    assert main._ai_call_count() == 1
+
+
+# -----------------------------
+# Fix round 7b, item 2: _top_up_missing_levels(skip_check=True) -- the
+# plain Quiz Builder's top-up no longer runs its own separate check-
+# regenerate-recheck cascade on just the topped-up slots.
+# -----------------------------
+def test_top_up_skip_check_does_not_call_the_classifier(monkeypatch):
+    import llm as llm_module
+
+    existing = [_short_answer(id=1, bloom_level="remember")]
+    topped_up_question = _short_answer(id=2, bloom_level="understand")
+    classifier_calls = {"n": 0}
+
+    def fake_generate_json(prompt, schema, system=None):
+        if schema is main.CLASSIFIER_SCHEMA:
+            classifier_calls["n"] += 1
+            return {"items": [{"id": 1, "level": "understand"}]}
+        return {"questions": [topped_up_question]}
+
+    monkeypatch.setattr(llm_module, "generate_json", fake_generate_json)
+
+    class FakePage:
+        content = "Some source text."
+
+    top_pages = [(1.0, FakePage())]
+    combined, warnings = main._top_up_missing_levels(
+        existing, "topic", top_pages, {"remember": 1, "understand": 1}, skip_check=True
+    )
+
+    assert classifier_calls["n"] == 0  # never checked -- skip_check=True
+    assert warnings == []
+    assert len(combined) == 2
+    topped_up = combined[1]
+    assert topped_up["bloom_check"] == "unchecked"
+    assert topped_up["detected_level"] is None
+    assert topped_up["reused_example"] is False
+
+
+def test_top_up_without_skip_check_still_checks_as_before(monkeypatch):
+    # Default behaviour (paper generation's call sites) is unchanged.
+    import llm as llm_module
+
+    existing = [_short_answer(id=1, bloom_level="remember")]
+    topped_up_question = _short_answer(id=2, bloom_level="understand")
+    classifier_calls = {"n": 0}
+
+    def fake_generate_json(prompt, schema, system=None):
+        if schema is main.CLASSIFIER_SCHEMA:
+            classifier_calls["n"] += 1
+            return {"items": [{"id": 1, "level": "understand"}]}
+        return {"questions": [topped_up_question]}
+
+    monkeypatch.setattr(llm_module, "generate_json", fake_generate_json)
+
+    class FakePage:
+        content = "Some source text."
+
+    top_pages = [(1.0, FakePage())]
+    combined, _ = main._top_up_missing_levels(
+        existing, "topic", top_pages, {"remember": 1, "understand": 1}
+    )
+
+    assert classifier_calls["n"] == 1
+    assert combined[1]["bloom_check"] == "verified"

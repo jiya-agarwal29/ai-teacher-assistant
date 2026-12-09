@@ -686,6 +686,17 @@ export default function AITools() {
               Long documents are processed in parts, then combined -- this may take a little longer…
             </span>
           )}
+          {/* Fix round 7b, item 3: a quiz can take a while (generation,
+              Bloom-level checking, a possible regeneration or top-up
+              pass) -- there is no request timeout cutting this off early
+              (see services/api.js), so say up front it may take up to a
+              minute instead of leaving a plain silent wait that looks
+              stuck. */}
+          {activeTab === 'quiz' && (
+            <span className="text-[10px] font-semibold text-violet-500 mt-2 text-center max-w-xs">
+              Generating… (this can take up to a minute)
+            </span>
+          )}
         </div>
       )}
 

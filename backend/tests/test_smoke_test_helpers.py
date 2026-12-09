@@ -123,6 +123,36 @@ def test_http_request_empty_body_returns_empty_dict(monkeypatch):
     assert body == {}
 
 
+# --- Fix round 7b, item 4: the quiz step gets its own longer timeout, so
+# a slow-but-working quiz doesn't fail this otherwise-healthy check. ---
+
+def test_step_quiz_uses_its_own_longer_timeout(monkeypatch):
+    import scripts.smoke_test as smoke_test_module
+
+    captured = {}
+
+    def fake_http_request(method, url, **kwargs):
+        captured["timeout"] = kwargs.get("timeout")
+        return 200, {"questions": []}
+
+    monkeypatch.setattr(smoke_test_module, "http_request", fake_http_request)
+
+    test = SmokeTest("https://example.invalid", "password")
+    test.token = "a.jwt.token"
+    test.step_quiz()
+
+    assert captured["timeout"] == smoke_test_module.QUIZ_TIMEOUT_SECONDS
+    assert smoke_test_module.QUIZ_TIMEOUT_SECONDS > smoke_test_module.DEFAULT_TIMEOUT_SECONDS
+
+
+def test_step_quiz_asks_for_a_small_quiz():
+    import scripts.smoke_test as smoke_test_module
+    import inspect
+
+    source = inspect.getsource(smoke_test_module.SmokeTest.step_quiz)
+    assert "count=3" in source  # a small, quick-to-check quiz, not a full-size one
+
+
 # --- SmokeTest.run_step bookkeeping ---
 
 def test_run_step_marks_failure_on_step_failed_without_raising():
