@@ -28,7 +28,12 @@ export default function DocumentView() {
   const [book, setBook] = useState(null);
   const [isLoading, setIsLoading] = useState(true);
   const [loadError, setLoadError] = useState('');
-  const [activeTab, setActiveTab] = useState(TABS.FILE);
+  // Fix round 8b: `selectedTab` only tracks what the teacher explicitly
+  // clicked (null until then); the actual tab shown is worked out during
+  // render below, so a default can depend on `book` without setting state
+  // inside an effect.
+  const [selectedTab, setSelectedTab] = useState(null);
+  const activeTab = selectedTab ?? (book && hasNoBrowserPreview(book.name) ? TABS.TEXT : TABS.FILE);
 
   const [fileInfo, setFileInfo] = useState(null);
   const [fileError, setFileError] = useState('');
@@ -41,13 +46,6 @@ export default function DocumentView() {
 
   const [retryError, setRetryError] = useState('');
   const [isRetrying, setIsRetrying] = useState(false);
-
-  // Fix round 8, item 8: PPT/Word files have no browser preview (the
-  // Original tab just shows a "can't be previewed" download link for
-  // them), so default to the Extracted text tab instead for those -- but
-  // only once, the first time `book` loads, so it never overrides a tab
-  // the teacher already clicked.
-  const defaultTabSetRef = useRef(false);
 
   // Read inside the effects below instead of closing over `book` directly,
   // same pattern as Documents.jsx's booksRef -- keeps each effect's guard
@@ -83,12 +81,6 @@ export default function DocumentView() {
     })();
     return () => { ignore = true; };
   }, [loadBook]);
-
-  useEffect(() => {
-    if (!book || defaultTabSetRef.current) return;
-    defaultTabSetRef.current = true;
-    if (hasNoBrowserPreview(book.name)) setActiveTab(TABS.TEXT);
-  }, [book]);
 
   // Poll for progress while processing, same pattern as Documents.jsx.
   useEffect(() => {
@@ -272,13 +264,13 @@ export default function DocumentView() {
         <>
           <div className="flex gap-2 border-b border-slate-200 dark:border-slate-800/80">
             <button
-              onClick={() => setActiveTab(TABS.FILE)}
+              onClick={() => setSelectedTab(TABS.FILE)}
               className={`px-4 py-2.5 text-xs font-bold border-b-2 transition-colors ${activeTab === TABS.FILE ? 'border-violet-500 text-violet-600 dark:text-violet-400' : 'border-transparent text-slate-400 dark:text-slate-500 hover:text-slate-600 dark:hover:text-slate-300'}`}
             >
               Original
             </button>
             <button
-              onClick={() => setActiveTab(TABS.TEXT)}
+              onClick={() => setSelectedTab(TABS.TEXT)}
               className={`px-4 py-2.5 text-xs font-bold border-b-2 transition-colors ${activeTab === TABS.TEXT ? 'border-violet-500 text-violet-600 dark:text-violet-400' : 'border-transparent text-slate-400 dark:text-slate-500 hover:text-slate-600 dark:hover:text-slate-300'}`}
             >
               Extracted text
