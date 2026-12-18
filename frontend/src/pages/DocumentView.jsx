@@ -3,6 +3,7 @@ import { useParams, useNavigate, Link } from 'react-router-dom';
 import { api } from '../services/api';
 import DocumentStatusBadge from '../components/DocumentStatusBadge';
 import { formatDateTime } from '../utils/formatDate';
+import { isPptxBook, hasNoBrowserPreview } from '../utils/documentLabels';
 import {
   ArrowLeft,
   Download,
@@ -41,6 +42,13 @@ export default function DocumentView() {
   const [retryError, setRetryError] = useState('');
   const [isRetrying, setIsRetrying] = useState(false);
 
+  // Fix round 8, item 8: PPT/Word files have no browser preview (the
+  // Original tab just shows a "can't be previewed" download link for
+  // them), so default to the Extracted text tab instead for those -- but
+  // only once, the first time `book` loads, so it never overrides a tab
+  // the teacher already clicked.
+  const defaultTabSetRef = useRef(false);
+
   // Read inside the effects below instead of closing over `book` directly,
   // same pattern as Documents.jsx's booksRef -- keeps each effect's guard
   // check reading the latest value without re-running on every render.
@@ -75,6 +83,12 @@ export default function DocumentView() {
     })();
     return () => { ignore = true; };
   }, [loadBook]);
+
+  useEffect(() => {
+    if (!book || defaultTabSetRef.current) return;
+    defaultTabSetRef.current = true;
+    if (hasNoBrowserPreview(book.name)) setActiveTab(TABS.TEXT);
+  }, [book]);
 
   // Poll for progress while processing, same pattern as Documents.jsx.
   useEffect(() => {
@@ -206,12 +220,12 @@ export default function DocumentView() {
               </span>
             )}
             {book.pages_total > 0 && (
-              <span>{book.pages_total} page{book.pages_total === 1 ? '' : 's'}</span>
+              <span>{book.pages_total} {isPptxBook(book.name) ? 'slide' : 'page'}{book.pages_total === 1 ? '' : 's'}</span>
             )}
           </div>
         </div>
         <div className="ml-auto shrink-0">
-          <DocumentStatusBadge status={book.status} pagesTotal={book.pages_total} pagesDone={book.pages_done} sourceType={book.source_type} bookId={book.id} />
+          <DocumentStatusBadge status={book.status} pagesTotal={book.pages_total} pagesDone={book.pages_done} sourceType={book.source_type} bookId={book.id} isPptx={isPptxBook(book.name)} />
         </div>
       </div>
 
@@ -220,7 +234,7 @@ export default function DocumentView() {
           <Loader2 size={28} className="mx-auto text-violet-500 animate-spin mb-3" />
           <p className="text-xs font-bold text-slate-700 dark:text-slate-200">
             {book.pages_total > 0
-              ? (book.source_type ? `Processing ${book.pages_done}/${book.pages_total}` : `Reading page ${book.pages_done} of ${book.pages_total}`)
+              ? (book.source_type ? `Processing ${book.pages_done}/${book.pages_total}` : `Reading ${isPptxBook(book.name) ? 'slide' : 'page'} ${book.pages_done} of ${book.pages_total}`)
               : 'Processing this document…'}
           </p>
         </div>
@@ -333,7 +347,7 @@ export default function DocumentView() {
                   {filteredPages.map((p) => (
                     <div key={p.page_number} className="p-4 rounded-2xl border border-slate-200 dark:border-slate-800/80 bg-white/40 dark:bg-slate-900/30">
                       <span className="text-[10px] font-extrabold uppercase tracking-wider text-violet-600 dark:text-violet-400">
-                        Page {p.page_number}
+                        {isPptxBook(book.name) ? 'Slide' : 'Page'} {p.page_number}
                       </span>
                       <p className="text-xs text-slate-700 dark:text-slate-300 mt-2 whitespace-pre-wrap leading-relaxed">
                         {p.extracted_text || <span className="italic text-slate-400 dark:text-slate-600">No text extracted for this page.</span>}

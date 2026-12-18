@@ -4,6 +4,7 @@ import { api, PENDING_DOCUMENTS_MESSAGE, userScopedKey } from '../services/api';
 import MessageWithDocsLink from '../components/MessageWithDocsLink';
 import MarkdownRenderer from '../components/MarkdownRenderer';
 import { cleanSnippetText } from '../utils/textCleanup';
+import { pageRefLabel } from '../utils/documentLabels';
 import { draftKeyFor, shouldRetryChatError } from './chatHelpers';
 import {
   Send,
@@ -58,6 +59,12 @@ export default function Chat() {
 
   // Citations side panel
   const [selectedCitation, setSelectedCitation] = useState(null);
+
+  // Fix round 8, item 5: per-document filter dropdown -- null (default)
+  // is "All documents" and searches every ready document, same as every
+  // chat question before this round; a book id scopes retrieval (and so
+  // every source shown/cited) to just that one.
+  const [selectedBookId, setSelectedBookId] = useState(null);
 
   // Powers the welcome screen's personalized suggestion chips -- loaded
   // once; a failure here just means a plainer welcome screen, not a
@@ -256,11 +263,11 @@ export default function Chat() {
   // runs *within* one such attempt; this is the outer, whole-request retry
   // for when even that gave up. Marks `convId` as "busy" so the UI can say
   // so instead of just sitting there silently.
-  const sendChatWithRetry = async (queryText, convId) => {
+  const sendChatWithRetry = async (queryText, convId, bookId) => {
     const maxAttempts = 3;
     for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
       try {
-        return await api.chat.send(queryText, convId);
+        return await api.chat.send(queryText, convId, bookId);
       } catch (err) {
         if (!shouldRetryChatError(err, attempt, maxAttempts)) throw err;
         setStatusByConv((prev) => ({ ...prev, [convId]: 'busy' }));
@@ -310,7 +317,7 @@ export default function Chat() {
         setStatusByConv((prev) => (prev[convId] ? prev : { ...prev, [convId]: 'working' }));
       }, 10000);
 
-      const res = await sendChatWithRetry(queryText, convId);
+      const res = await sendChatWithRetry(queryText, convId, selectedBookId);
 
       const assistantMessage = {
         role: 'assistant',
@@ -533,11 +540,18 @@ export default function Chat() {
                   ? 'bg-gradient-to-r from-violet-600 to-indigo-500 border-violet-500 text-white shadow-violet-500/5'
                   : 'bg-white dark:bg-slate-800 border-slate-200 dark:border-slate-800 text-slate-700 dark:text-slate-200'}`}
               >
-                {/* Message Text */}
+                {/* Message Text -- Fix round 8, item 6: the user's own
+                    typed question is shown as plain text, not run through
+                    MarkdownRenderer, whose fixed slate/charcoal text
+                    colors (meant for the white assistant bubble) were
+                    overriding this bubble's "text-white" and leaving
+                    barely-readable dark text on the green gradient. */}
                 <div className="space-y-2">
                   {msg.content === PENDING_DOCUMENTS_MESSAGE
                     ? <MessageWithDocsLink message={msg.content} />
-                    : renderMessageContent(msg.content)}
+                    : msg.role === 'user'
+                      ? <p className="whitespace-pre-wrap">{msg.content}</p>
+                      : renderMessageContent(msg.content)}
                 </div>
 
                 {/* Citations list */}
@@ -555,7 +569,7 @@ export default function Chat() {
                         >
                           <BookOpen size={10} className="text-slate-400" />
                           <span className="truncate max-w-[120px]">{src.book_name}</span>
-                          <span className="text-slate-400 font-normal">p. {src.page_number}</span>
+                          <span className="text-slate-400 font-normal">{pageRefLabel(src.book_name, src.page_number)}</span>
                           {src.similarity_score != null && (
                             <span className="text-green-500 text-[8px] ml-1 bg-green-500/10 px-1 rounded">
                               {Math.round(src.similarity_score * 100)}%
@@ -604,6 +618,23 @@ export default function Chat() {
 
         {/* Input Bar */}
         <div className="p-4 border-t border-slate-200 dark:border-slate-800/50 bg-white/40 dark:bg-slate-900/20 backdrop-blur-md">
+          {/* Fix round 8, item 5: per-document filter -- scopes retrieval
+              to just one document instead of searching all of them. */}
+          {readyBooks.length > 0 && (
+            <div className="flex items-center gap-1.5 mb-2 px-1">
+              <BookOpen size={11} className="text-slate-400 shrink-0" />
+              <select
+                value={selectedBookId ?? ''}
+                onChange={(e) => setSelectedBookId(e.target.value ? Number(e.target.value) : null)}
+                className="text-[10px] font-semibold text-slate-500 dark:text-slate-400 bg-transparent border-none outline-none max-w-[220px] truncate cursor-pointer hover:text-violet-600 dark:hover:text-violet-400"
+              >
+                <option value="">All documents</option>
+                {readyBooks.map((book) => (
+                  <option key={book.id} value={book.id}>{truncateBookName(book.name)}</option>
+                ))}
+              </select>
+            </div>
+          )}
           <form
             onSubmit={(e) => {
               e.preventDefault();
@@ -618,7 +649,7 @@ export default function Chat() {
                 setQuestion(e.target.value);
                 setDraftForConv(activeConvId, e.target.value);
               }}
-              placeholder={isTyping ? 'Generating answer...' : 'Ask assistant about operating systems...'}
+              placeholder={isTyping ? 'Generating answer...' : 'Ask a question about your notes...'}
               disabled={isTyping}
               className="flex-1 bg-transparent border-none outline-none py-2 text-xs text-slate-800 dark:text-slate-100 placeholder-slate-400"
             />
@@ -653,7 +684,7 @@ export default function Chat() {
             <div className="p-3.5 bg-slate-50 dark:bg-slate-800/40 rounded-xl space-y-2 border border-slate-100 dark:border-slate-800">
               <div className="flex justify-between text-[10px] text-slate-400 dark:text-slate-500 font-semibold">
                 <span>FILE NAME</span>
-                <span className="text-violet-500">p. {selectedCitation.page_number}</span>
+                <span className="text-violet-500">{pageRefLabel(selectedCitation.book_name, selectedCitation.page_number)}</span>
               </div>
               <h4 className="font-bold text-slate-700 dark:text-slate-200 break-words">{selectedCitation.book_name}</h4>
               <div className="flex justify-between items-center text-[9px] pt-1 border-t border-slate-200/50 dark:border-slate-700/50">
@@ -665,9 +696,9 @@ export default function Chat() {
             <div className="space-y-2">
               <span className="text-[10px] font-bold text-slate-400 dark:text-slate-500 uppercase tracking-wider block">Cited Context Text Segment</span>
 
-              <div className="p-4 rounded-xl bg-slate-50/50 dark:bg-slate-950/30 text-[11px] leading-relaxed text-slate-600 dark:text-slate-300 whitespace-pre-wrap select-all border border-slate-200/30 dark:border-slate-800/50">
+              <div className="p-4 rounded-xl bg-slate-50/50 dark:bg-slate-950/30 text-[11px] leading-relaxed text-slate-600 dark:text-slate-300 select-all border border-slate-200/30 dark:border-slate-800/50">
                 {selectedCitation?.content
-                  ? cleanSnippetText(selectedCitation.content)
+                  ? <MarkdownRenderer content={cleanSnippetText(selectedCitation.content)} />
                   : "Exact context block could not be fetched, but the chunk reference is valid."}
               </div>
             </div>

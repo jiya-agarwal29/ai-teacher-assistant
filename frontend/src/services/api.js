@@ -134,6 +134,17 @@ function friendlyMessageForStatus(status, fallback) {
   return FRIENDLY_STATUS_MESSAGES[status] || fallback;
 }
 
+// Fix round 8, item 1: every request used to be able to hang forever --
+// no AbortController, no timeout -- so a connection that got stuck (e.g.
+// the browser's own per-origin connection limit exhausted by an abandoned
+// poll, see PaperView.jsx's status poller) just sat "pending" with no
+// error and no way out short of closing every tab. A generous but FINITE
+// timeout means a stuck request always eventually fails loudly instead.
+// Quiz/paper/AI-tool generation calls are genuinely slow (a real Gemini
+// call, not a stuck connection), so they get a much longer budget.
+export const DEFAULT_TIMEOUT_MS = 30000;
+export const GENERATION_TIMEOUT_MS = 120000;
+
 async function request(endpoint, options = {}) {
   // Any API call counts as user activity for AuthProvider's idle-aware
   // session handling (see utils/activity.js) -- a logged-in user making
@@ -142,27 +153,51 @@ async function request(endpoint, options = {}) {
   recordActivity();
 
   const token = getToken();
-  
+  const { timeoutMs = DEFAULT_TIMEOUT_MS, signal: externalSignal, ...fetchOptions } = options;
+
   // Build headers
   const headers = {
-    ...options.headers,
+    ...fetchOptions.headers,
   };
-  
+
   if (token) {
     headers['Authorization'] = `Bearer ${token}`;
   }
-  
+
   const url = `${API_BASE_URL}${endpoint}`;
-  
+
+  // Fix round 8, item 1: a page that wants to cancel an in-flight request
+  // on unmount (e.g. PaperView's status poller) passes its own `signal`;
+  // it's combined with this function's own timeout controller below so
+  // either one aborts the fetch, rather than the caller's signal having
+  // to also implement its own timeout.
+  const controller = new AbortController();
+  const timeoutId = setTimeout(() => controller.abort(), timeoutMs);
+  const onExternalAbort = () => controller.abort();
+  if (externalSignal) {
+    if (externalSignal.aborted) controller.abort();
+    else externalSignal.addEventListener('abort', onExternalAbort);
+  }
+
   let response;
   const untrack = trackRequest();
   try {
-    response = await fetch(url, { ...options, headers });
+    response = await fetch(url, { ...fetchOptions, headers, signal: controller.signal });
   } catch (netError) {
+    if (netError.name === 'AbortError') {
+      if (externalSignal?.aborted) {
+        // The caller cancelled this on purpose (e.g. the page that
+        // started it was left) -- not a real failure to report.
+        throw Object.assign(new Error('Request cancelled.'), { cancelled: true });
+      }
+      throw new Error('The request took too long and was cancelled. Please check your connection and try again.', { cause: netError });
+    }
     // True network connection failure (e.g. server down)
     console.error(`Network connection failed on ${endpoint}:`, netError.message);
     throw new Error('Failed to connect to backend server. Please ensure the backend is running.', { cause: netError });
   } finally {
+    clearTimeout(timeoutId);
+    if (externalSignal) externalSignal.removeEventListener('abort', onExternalAbort);
     untrack();
   }
 
@@ -499,17 +534,20 @@ export const api = {
 
   chat: {
     /**
-     * POST /chat {question, conversation_id?} -- conversationId is
-     * optional; when given (and owned), the server saves this question
+     * POST /chat {question, conversation_id?, book_id?} -- conversationId
+     * is optional; when given (and owned), the server saves this question
      * and the answer into that conversation itself (Phase 6C). POST,
      * not GET (Phase 6D), so the question never ends up sitting in a URL.
+     * `bookId` (Fix round 8, item 5): the chat page's per-document filter
+     * -- omitted/null searches every document, same as before this round.
      */
-    send: (question, conversationId) => request('/chat', {
+    send: (question, conversationId, bookId) => request('/chat', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
         question,
         conversation_id: conversationId ?? null,
+        book_id: bookId ?? null,
       }),
     })
   },
@@ -585,7 +623,7 @@ export const api = {
      */
     semantic: (query) => {
       const queryParams = new URLSearchParams({ query });
-      return request(`/semantic-search?${queryParams.toString()}`);
+      return request(`/semantic-search?${queryParams.toString()}`, { timeoutMs: GENERATION_TIMEOUT_MS });
     }
   },
   
@@ -610,7 +648,7 @@ export const api = {
       if (bookIds && bookIds.length > 0) {
         queryParams.append('book_ids', bookIds.join(','));
       }
-      return request(`/generate-quiz?${queryParams.toString()}`);
+      return request(`/generate-quiz?${queryParams.toString()}`, { timeoutMs: GENERATION_TIMEOUT_MS });
     }
   },
 
@@ -677,6 +715,7 @@ export const api = {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(type ? { type } : {}),
+      timeoutMs: GENERATION_TIMEOUT_MS,
     }),
 
     /**
@@ -724,13 +763,16 @@ export const api = {
      * GET /papers/{id} -- full detail: settings, plan, slots (each with
      * its question, if filled), blueprint target/planned/actual, warnings.
      */
-    get: (id) => request(`/papers/${id}`),
+    get: (id, { signal } = {}) => request(`/papers/${id}`, { signal }),
 
     /**
      * GET /papers/{id}/status -- lightweight poll target while generating:
      * {id, status, error, waiting_for_ai, progress_done, progress_total}.
+     * Fix round 8, item 1: accepts an AbortSignal so the status poller
+     * (PaperView.jsx) can cancel an in-flight poll on unmount/status
+     * change instead of leaving it to hang until the default timeout.
      */
-    status: (id) => request(`/papers/${id}/status`),
+    status: (id, { signal } = {}) => request(`/papers/${id}/status`, { signal }),
 
     /**
      * POST /papers {title, subject?, subject_code?, exam_date?,
@@ -788,6 +830,7 @@ export const api = {
      */
     regenerateSlot: (id, slotId) => request(`/papers/${id}/slots/${slotId}/regenerate`, {
       method: 'POST',
+      timeoutMs: GENERATION_TIMEOUT_MS,
     }),
 
     /**
@@ -954,6 +997,7 @@ export const api = {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(body),
+        timeoutMs: GENERATION_TIMEOUT_MS,
       });
     },
 
@@ -964,6 +1008,7 @@ export const api = {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ topic }),
+      timeoutMs: GENERATION_TIMEOUT_MS,
     }),
 
     /**
@@ -977,6 +1022,7 @@ export const api = {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(level ? { question, level } : { question }),
+      timeoutMs: GENERATION_TIMEOUT_MS,
     }),
   }
 };

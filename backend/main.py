@@ -624,12 +624,25 @@ QUIZ_PROMPT_RULES = (
     "short marking guide), not just a single correct sentence. Every question "
     "must test a different idea, concept, or scenario from every other question "
     "in this quiz and from the sources -- no two questions may share the same "
-    "underlying concept or scenario setup, even if worded differently. Every "
+    "underlying concept or scenario setup, even if worded differently. This "
+    "applies even to two questions offered as EITHER/OR alternatives for the "
+    "same slot (the student answers only ONE) -- they must still be genuinely "
+    "different tasks, not the same question in different words. When the "
+    "sources keep illustrating the same concept with one example (e.g. a "
+    "Shape/Circle/Rectangle class hierarchy), invent a DIFFERENT concrete "
+    "example or scenario for each question that needs one, rather than reusing "
+    "that same example across multiple questions. Every "
     "question needs a source_index (the number of the source chunk it's "
     "grounded in) and a bloom_level matching exactly the level it was written "
     "for below. Keep each question's own text short -- about 2-3 lines: a "
     "brief scenario (if one is needed) plus one clear task, not a long "
-    f"multi-paragraph setup. {MATH_PLAIN_TEXT_RULE}"
+    "multi-paragraph setup. Never write phrases like \"based on the source "
+    "text\", \"according to the document/notes\", \"as per the above\", or "
+    "\"from the given source\" into the question's own text -- the student "
+    "never sees which source chunk a question came from, so these phrases "
+    "are meaningless to them; just ask the question directly. Every fact "
+    "or technical claim stated as PART OF the question's own premise "
+    f"(not just its answer) must itself be technically correct. {MATH_PLAIN_TEXT_RULE}"
 )
 
 # A question's Bloom level is chosen when it's written (here, by the prompt
@@ -731,6 +744,32 @@ PATTERN_IMPORT_SCHEMA = {
 }
 
 
+# Fix round 8, item 11: the live re-test found 5- and 10-mark questions
+# with a one-line correctAnswer -- technically listing the right marking
+# points in `marking_scheme` but never actually writing them out as the
+# answer text itself, which is what a student/teacher actually reads.
+# Scales the minimum expected shape to the marks on offer rather than one
+# generic "be thorough" line, which evidently wasn't concrete enough.
+def _answer_length_rule(marks: int) -> str:
+    if marks <= 2:
+        return (
+            "The answer can be a short phrase or one sentence -- don't pad it."
+        )
+    if marks <= 4:
+        return (
+            f"The answer must be written out in full (not just listed in marking_scheme) "
+            f"as {marks // 2 or 1}-{marks} complete sentences, one per marking-scheme point."
+        )
+    return (
+        f"CRITICAL: the answer must be written out in full as a structured, multi-point "
+        f"response (not just listed in marking_scheme) that explicitly covers EVERY point "
+        f"in the marking scheme as its own sentence or short paragraph -- a one-line or "
+        f"single-sentence answer is WRONG for a {marks}-mark question and must never happen. "
+        "Use short paragraphs or a numbered/bulleted structure matching the marking scheme's "
+        "own points."
+    )
+
+
 def _bloom_level_prompt_block(
     level_counts: dict, marks_by_level: dict = None, paper_kind: str = "written", avoid_verbs: dict = None
 ) -> str:
@@ -765,7 +804,8 @@ def _bloom_level_prompt_block(
                 f"marking_scheme: a list of {{point, marks}} key points a full answer needs, "
                 f"whose marks add up to EXACTLY {marks} (e.g. a 2-mark question needs 2 points "
                 "worth 1 each, or 1 point worth 2; an mcq always has exactly one point worth "
-                "all the marks)."
+                "all the marks). "
+                f"{_answer_length_rule(marks)}"
             )
         else:
             allowed = ", ".join(level.question_types)
@@ -1162,7 +1202,14 @@ def _jaccard_similarity(text_a: str, text_b: str) -> float:
 # restating "inheritance models an is-a relationship"). Gated behind the
 # shared-term check so two genuinely unrelated questions (no shared
 # vocabulary at all) never pay for an embedding call or risk a false match.
-NEAR_DUPLICATE_EMBEDDING_THRESHOLD = 0.92
+#
+# Fix round 8, item 9: lowered from 0.92 -- real duplicates from the live
+# re-test (quiz "why did AI calls drop" Q3/Q6, paper "pure virtual draw/
+# render" Q7/Q8) were worded differently enough that their embedding
+# similarity never reached the old bar even though they asked the exact
+# same thing. 0.92 was effectively "almost the same sentence"; this is
+# "same underlying question", which is what this check is actually for.
+NEAR_DUPLICATE_EMBEDDING_THRESHOLD = 0.85
 
 
 def _shares_grounding_terms(text_a: str, text_b: str, min_shared: int = 2) -> bool:
@@ -1182,7 +1229,9 @@ def _shares_grounding_terms(text_a: str, text_b: str, min_shared: int = 2) -> bo
     return len(_grounding_terms(text_a) & _grounding_terms(text_b)) >= min_shared
 
 
-def _drop_near_duplicates(questions: list, drop_log: list = None, already_used_texts: list = None) -> list:
+def _drop_near_duplicates(
+    questions: list, drop_log: list = None, already_used_texts: list = None, force_pairs=None
+) -> list:
     """
     _validate_quiz_questions already drops *exact*-text duplicates; this
     catches near-identical rewordings it wouldn't. Two checks, either one
@@ -1208,12 +1257,22 @@ def _drop_near_duplicates(questions: list, drop_log: list = None, already_used_t
     earlier group's question is caught here too, not just within this one
     batch. These texts are never themselves dropped (they're already
     committed); they only ever block a question in `questions`.
+
+    `force_pairs` (Fix round 8, item 9): a set of 0-based (i, j) index
+    pairs into `questions` that always get the embedding check, even
+    without shared vocabulary -- used for a paper's EITHER/OR alternative
+    slots (generate_paper_body's _either_or_force_pairs), since the
+    teacher only ever uses ONE of the two, so they need to be genuinely
+    different questions even when worded with no overlapping terms at all
+    (e.g. one phrased as a diagram task, the other as a design-choice
+    question, both really asking about the same override).
     """
     texts = [q["question"] for q in questions]
     extra_texts = already_used_texts or []
     n = len(questions)
     m = len(extra_texts)
     all_texts = texts + extra_texts
+    force_pairs = force_pairs or ()
 
     jaccard_by_pair = {}
     candidate_pairs = []
@@ -1221,7 +1280,9 @@ def _drop_near_duplicates(questions: list, drop_log: list = None, already_used_t
         for j in range(i + 1, n + m):
             jaccard = _jaccard_similarity(all_texts[i], all_texts[j])
             jaccard_by_pair[(i, j)] = jaccard
-            if jaccard < NEAR_DUPLICATE_JACCARD_THRESHOLD and _shares_grounding_terms(all_texts[i], all_texts[j]):
+            if jaccard < NEAR_DUPLICATE_JACCARD_THRESHOLD and (
+                _shares_grounding_terms(all_texts[i], all_texts[j]) or (i, j) in force_pairs
+            ):
                 candidate_pairs.append((i, j))
 
     embedding_similarity = {}
@@ -1261,6 +1322,40 @@ def _drop_near_duplicates(questions: list, drop_log: list = None, already_used_t
                     drop_log.append("too similar to another question in this quiz")
 
     return [q for idx, q in enumerate(questions) if idx not in dropped_indices]
+
+
+def _either_or_force_pairs(questions: list, slot_windows: list) -> set:
+    """
+    Fix round 8, item 9: 0-based (i, j) index pairs into `questions` whose
+    questions were written for the two alternative slots of the same
+    EITHER/OR pair (paper.py's "Answer EITHER (a) OR (b)" convention --
+    same slot.number, options "a" and "b") -- passed as _drop_near_duplicates'
+    `force_pairs` so these are always compared for a near-duplicate, even
+    when worded differently enough to dodge the normal shared-vocabulary
+    gate. A real re-test failure (paper 12(a) vs 12(b), both a Shape-
+    hierarchy abstraction/inheritance/polymorphism design question) was
+    exactly this: two alternatives a student picks only ONE of ended up
+    being the same task in different words.
+
+    `slot_windows` is the SAME (slot, window) list _build_quiz_prompt's
+    numbered sources were built from, so a question's 1-based
+    source_index maps straight back to the slot it was written for.
+    """
+    slot_by_source_index = {
+        idx: slot for idx, (slot, _window) in enumerate(slot_windows, start=1)
+    }
+    option_index_by_number = {"a": {}, "b": {}}
+    for q_idx, q in enumerate(questions):
+        slot = slot_by_source_index.get(q.get("source_index"))
+        if slot is None or slot.option not in ("a", "b"):
+            continue
+        option_index_by_number[slot.option][slot.number] = q_idx
+
+    return {
+        (min(a_idx, b_idx), max(a_idx, b_idx))
+        for number, a_idx in option_index_by_number["a"].items()
+        if (b_idx := option_index_by_number["b"].get(number)) is not None
+    }
 
 
 # Phase 5B quality fix: a paper question must actually be grounded in the
@@ -1328,6 +1423,37 @@ def _filter_grounded(questions: list, slot_windows: list, drop_log: list = None)
     return kept
 
 
+def _filter_grounded_in_any(questions: list, top_pages, drop_log: list = None) -> list:
+    """
+    Fix round 8, item 10: the Quiz Builder's own, more lenient grounding
+    check. A paper's _filter_grounded above checks a question against the
+    ONE window it was deliberately written for (paper generation assigns
+    each slot its own non-overlapping source window); a quiz question is
+    instead written from a topic's several retrieved chunks at once, and
+    source_index is just the model's own best guess at which one it
+    mainly used -- not a precise assignment worth dropping a question over
+    if it's slightly off. So this checks a question's answer against the
+    COMBINED vocabulary of every chunk retrieved for the quiz's topic,
+    catching the case the live re-test actually hit (an answer giving a
+    specific reason/mechanism none of the retrieved sources state at all --
+    e.g. "why did AI calls drop from 9 to 5?" when the slides only give
+    the two numbers) without being so strict it drops a fine question over
+    a merely-approximate source_index.
+    """
+    combined_terms = set()
+    for _, page in top_pages:
+        combined_terms |= _grounding_terms(getattr(page, "content", "") or "")
+
+    kept = []
+    for q in questions:
+        combined = f"{q.get('question', '')} {q.get('correctAnswer', '')}"
+        if len(_grounding_terms(combined) & combined_terms) >= GROUNDING_MIN_SHARED_TERMS:
+            kept.append(q)
+        elif drop_log is not None:
+            drop_log.append("not grounded in the retrieved sources")
+    return kept
+
+
 # Fix round 5 follow-up, item 1: the Bloom-level classifier check and the
 # answer-key/quality check used to be two separate AI calls per pass (a
 # mid_sem_50 paper, 14 questions, made ~18 classifier calls plus ~9
@@ -1385,12 +1511,25 @@ ANSWER_KEY_CHECK_INSTRUCTIONS = (
     "circular; the stem matches what the answer actually answers; and "
     "every option/fact it relies on is actually covered in that source.\n"
     "- \"wrong_answer\": the answer or marking scheme is incomplete or "
-    "technically wrong -- also return corrected_answer (and "
-    "corrected_marking_scheme if marks were given) with the fix.\n"
+    "technically wrong -- this INCLUDES an answer too short to actually "
+    "cover every point in its own marking_scheme (e.g. a single line or "
+    "sentence for a 5+ mark question, when the marking scheme lists "
+    "several points) even if every point it DOES mention is correct -- "
+    "also return corrected_answer (and corrected_marking_scheme if marks "
+    "were given) with the fix, writing the fix out in full, covering "
+    "every marking-scheme point as its own sentence, never just a list.\n"
     "- \"circular\": the answer just repeats/rephrases the question's own "
     "stem instead of actually answering it.\n"
     "- \"unsupported\": the question asks about a fact, term, or option "
-    "the named source never actually covers.\n"
+    "the named source never actually covers -- this INCLUDES asking for a "
+    "reason, cause, or mechanism (e.g. 'what optimization caused this "
+    "number to change?') when the source only states the outcome/numbers "
+    "themselves and never actually explains why/how, AND a question stem "
+    "that states a technically WRONG premise as if it were true (e.g. "
+    "'the compiler resolves the call at execution time' -- backwards for "
+    "a virtual/dynamic call) even if the actual answer/options are "
+    "otherwise fine -- a wrong premise can't be fixed with just a "
+    "corrected_answer, so drop it instead.\n"
     "- \"mismatched\": the stem asks one thing but the answer/options "
     "address something else.\n"
     "Only \"wrong_answer\" needs corrected_answer/corrected_marking_scheme -- "
@@ -2531,7 +2670,7 @@ _MAX_MERGED_SOURCES = 10
 _CITATION_PATTERN = re.compile(r'\[(\d+)\]')
 
 
-def _retrieve_relevant_pages(db: Session, user_id: int, text: str, top_k: int):
+def _retrieve_relevant_pages(db: Session, user_id: int, text: str, top_k: int, book_ids=None):
     """
     Shared per-question(-part) retrieval step used by both the single- and
     multi-part paths below: get the top_k best matches above the relevance
@@ -2539,15 +2678,19 @@ def _retrieve_relevant_pages(db: Session, user_id: int, text: str, top_k: int):
     neighbor chunks (Fix round 2, item 8). Returns (pages, is_relevant) --
     pages may be non-empty even when is_relevant is False (a weak,
     irrelevant match), so callers must check is_relevant, not just pages.
+
+    `book_ids` (Fix round 8, item 5): scopes retrieval to just those
+    books, same as quiz/paper generation's "Choose document(s)" -- see
+    retrieve()'s own docstring. None (the default) searches every document.
     """
-    pages = _retrieve_or_503(db, user_id, text, top_k=top_k, apply_threshold=True)
+    pages = _retrieve_or_503(db, user_id, text, top_k=top_k, apply_threshold=True, book_ids=book_ids)
     pages = expand_with_neighbor_chunks(db, pages)
     context = " ".join(page.content for _, page in pages)
     is_relevant = bool(pages) and check_context_relevance(text, context, pages[0][0])
     return pages, is_relevant
 
 
-def _retrieve_sources_for_question(db: Session, user_id: int, question: str):
+def _retrieve_sources_for_question(db: Session, user_id: int, question: str, book_ids=None):
     """
     Shared by /chat and /tools/tutor: splits a long, multi-part question
     (split_question_parts, Fix round 2, item 7) and retrieves each part
@@ -2555,6 +2698,11 @@ def _retrieve_sources_for_question(db: Session, user_id: int, question: str):
     the whole question as a single query, which tends to match nothing
     well enough to pass the relevance check even when every individual
     part has an answer in the notes.
+
+    `book_ids` (Fix round 8, item 5): the chat page's per-document filter
+    -- None (default, every existing caller before this round) searches
+    every document; a one-element list scopes retrieval (and so every
+    source shown/cited) to just that document.
 
     Returns (top_pages, parts, uncovered_parts, retrieval_seconds).
     top_pages is empty when nothing relevant was found for ANY part.
@@ -2572,14 +2720,14 @@ def _retrieve_sources_for_question(db: Session, user_id: int, question: str):
     retrieval_started_at = time.perf_counter()
 
     if len(parts) == 1:
-        top_pages, is_relevant = _retrieve_relevant_pages(db, user_id, question, top_k=5)
+        top_pages, is_relevant = _retrieve_relevant_pages(db, user_id, question, top_k=5, book_ids=book_ids)
         if not is_relevant:
             top_pages = []
     else:
         merged_pages = []
         merged_ids = set()
         for part in parts:
-            part_pages, part_is_relevant = _retrieve_relevant_pages(db, user_id, part, top_k=_PART_TOP_K)
+            part_pages, part_is_relevant = _retrieve_relevant_pages(db, user_id, part, top_k=_PART_TOP_K, book_ids=book_ids)
             if not part_is_relevant:
                 uncovered_parts.append(part)
                 continue
@@ -2629,7 +2777,7 @@ def _build_numbered_sources(db: Session, top_pages):
     return sources, numbered_sources
 
 
-def _answer_question(question: str, current_user: User, db: Session, conversation_id: int = None):
+def _answer_question(question: str, current_user: User, db: Session, conversation_id: int = None, book_ids=None):
     """
     Shared retrieval + grounded-answer pipeline for /chat -- strictly
     notes-only (Fix round 3, item 1: /tools/tutor no longer shares this
@@ -2645,6 +2793,9 @@ def _answer_question(question: str, current_user: User, db: Session, conversatio
     true} on a real answer -- Fix item 5 -- so /analytics/summary's
     queries/queries_answered totals agree with what was actually shown,
     and never on a 503 (no outcome to record yet).
+
+    `book_ids` (Fix round 8, item 5): the chat page's per-document filter
+    dropdown -- None (default) searches every document the user has.
     """
     pending_message = _pending_documents_message_or_none(db, current_user.id)
     if not user_has_documents(db, current_user.id):
@@ -2661,7 +2812,7 @@ def _answer_question(question: str, current_user: User, db: Session, conversatio
         return {"message": answer}
 
     top_pages, parts, uncovered_parts, retrieval_seconds = _retrieve_sources_for_question(
-        db, current_user.id, question
+        db, current_user.id, question, book_ids=book_ids
     )
 
     if not top_pages:
@@ -2821,6 +2972,10 @@ def _answer_tutor_question(question: str, level: str, current_user: User, db: Se
 class ChatRequest(BaseModel):
     question: str
     conversation_id: int | None = None
+    # Fix round 8, item 5: the chat page's per-document filter dropdown --
+    # None (default) is "All documents" and searches everything the user
+    # has, same as every chat question before this round.
+    book_id: int | None = None
 
 
 @app.post("/chat")
@@ -2839,7 +2994,13 @@ def chat_with_pdf_post(
     proxy all see request bodies far less readily than URLs. This is the
     one the frontend actually calls now; prefer it for anything new.
     """
-    return _answer_question(payload.question, current_user, db, payload.conversation_id)
+    try:
+        book_ids = _parse_book_ids(
+            str(payload.book_id) if payload.book_id is not None else None, db, current_user.id
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc))
+    return _answer_question(payload.question, current_user, db, payload.conversation_id, book_ids=book_ids)
 
 
 @app.get("/chat")
@@ -3764,6 +3925,13 @@ def generate_ai_quiz(
         questions = _drop_near_duplicates(questions, drop_log)
         dedup_seconds = time.perf_counter() - dedup_started_at
 
+        # Fix round 8, item 10: the Quiz Builder never checked grounding
+        # at all -- a question could ask for a reason/mechanism/term the
+        # retrieved sources never actually give (e.g. the live re-test's
+        # "why did AI calls drop from 9 to 5?" when the slide only states
+        # the two numbers, not a cause), and nothing caught it.
+        questions = _filter_grounded_in_any(questions, top_pages, drop_log)
+
         # Fix round 7b, item 2: skip_check=True -- a missing level's top-up
         # batch used to go through this exact same check-regenerate-recheck
         # cascade AGAIN, just for those slots (up to 3 more AI calls on top
@@ -3779,6 +3947,11 @@ def generate_ai_quiz(
             questions, topic, top_pages, level_counts, drop_log, recent_questions, skip_check=True
         )
         topup_seconds = time.perf_counter() - topup_started_at
+
+        # Top-up's own fresh candidates need the same grounding check --
+        # same reasoning as the near-duplicate re-check already applied to
+        # a paper's own top-up (Fix round 5 follow-up, item 2).
+        questions = _filter_grounded_in_any(questions, top_pages, drop_log)
 
         quiz_text = format_quiz_text(questions)
 
@@ -5592,10 +5765,38 @@ def generate_paper(db: Session, paper_row: Paper) -> None:
     # the very end instead of a generic per-slot one.
     duplicate_drops_by_book = {}
 
-    for (level, marks, _book_id), slot_windows in groups.items():
+    # Fix round 8, item 13: groups above are naturally one call per
+    # (level, marks, book) combination -- several such groups for the SAME
+    # book get merged into one shared generate_json call below (a
+    # multi-level level_counts/marks_by_level, exactly like Quiz Builder
+    # already sends), as long as no two merged groups share a Bloom level
+    # (marks_by_level only holds one marks value per level, so two
+    # different marks at the same level could never both fit in it).
+    # Never merges across books -- see the comment above where `groups` is
+    # built for why that boundary has to stay put. Every downstream step
+    # (quality/Bloom check, dedup, grounding, top-up) already operates
+    # generically over whatever level_counts/slot_windows it's given --
+    # Quiz Builder already exercises the multi-level case -- so merging
+    # here needs no changes to any of those functions, only to how the
+    # groups are batched up and to the per-slot bits below that used to
+    # assume one (level, marks) pair per batch.
+    batches_by_book = {}
+    for (level, marks, book_id), slot_windows in groups.items():
+        book_batches = batches_by_book.setdefault(book_id, [])
+        batch = next((b for b in book_batches if level not in b["level_counts"]), None)
+        if batch is None:
+            batch = {"level_counts": {}, "marks_by_level": {}, "slot_windows": []}
+            book_batches.append(batch)
+        batch["level_counts"][level] = len(slot_windows)
+        batch["marks_by_level"][level] = marks
+        batch["slot_windows"].extend(slot_windows)
+
+    for book_id, book_batches in batches_by_book.items():
+      for batch in book_batches:
+        slot_windows = batch["slot_windows"]
+        level_counts = batch["level_counts"]
+        marks_by_level = batch["marks_by_level"]
         top_pages = [(1.0, window) for _, window in slot_windows]
-        level_counts = {level: len(slot_windows)}
-        marks_by_level = {level: marks}
         drop_log = []
         recent_questions = _recent_question_texts(db, paper_row.user_id, topic)
 
@@ -5614,7 +5815,10 @@ def generate_paper(db: Session, paper_row: Paper) -> None:
         questions = _check_quality_and_bloom_levels(
             questions, topic, top_pages, drop_log, recent_questions, marks_by_level, pattern.paper_kind
         )
-        questions = _drop_near_duplicates(questions, drop_log, already_used_texts=paper_question_texts)
+        questions = _drop_near_duplicates(
+            questions, drop_log, already_used_texts=paper_question_texts,
+            force_pairs=_either_or_force_pairs(questions, slot_windows)
+        )
         questions = _filter_grounded(questions, slot_windows, drop_log)
         questions, _ = _top_up_missing_levels(
             questions, topic, top_pages, level_counts, drop_log, recent_questions, marks_by_level, pattern.paper_kind
@@ -5626,7 +5830,10 @@ def generate_paper(db: Session, paper_row: Paper) -> None:
         # through uncaught. Re-running the SAME cheap check again here
         # (Jaccard first, embeddings only if something actually shares
         # vocabulary) catches that without adding any AI call.
-        questions = _drop_near_duplicates(questions, drop_log, already_used_texts=paper_question_texts)
+        questions = _drop_near_duplicates(
+            questions, drop_log, already_used_texts=paper_question_texts,
+            force_pairs=_either_or_force_pairs(questions, slot_windows)
+        )
         # Fix round 5, item 5: extends the Round 4 Bank near-duplicate
         # check (previously quiz-only) to paper-origin questions too.
         duplicate_of_by_text = _mark_bank_duplicates(db, paper_row.user_id, questions)
@@ -5634,9 +5841,10 @@ def generate_paper(db: Session, paper_row: Paper) -> None:
 
         if drop_log:
             reason_counts = Counter(drop_log)
+            levels_desc = ", ".join(f"{lvl} ({m} marks)" for lvl, m in marks_by_level.items())
             logger.info(
-                "Paper %d generation for level '%s' (%d marks): %s",
-                paper_row.id, level, marks,
+                "Paper %d generation for levels %s: %s",
+                paper_row.id, levels_desc,
                 "; ".join(f"dropped {c}: {r}" for r, c in reason_counts.items())
             )
 
@@ -5662,7 +5870,7 @@ def generate_paper(db: Session, paper_row: Paper) -> None:
                 warnings = _clear_slot_warnings(warnings, slot)
                 warnings.append(f"{_slot_label(slot)}: couldn't generate a question for this slot.")
                 if group_had_duplicate_drop:
-                    duplicate_drops_by_book[_book_id] = duplicate_drops_by_book.get(_book_id, 0) + 1
+                    duplicate_drops_by_book[book_id] = duplicate_drops_by_book.get(book_id, 0) + 1
                 continue
 
             db_question = Question(
@@ -5685,7 +5893,7 @@ def generate_paper(db: Session, paper_row: Paper) -> None:
             db.add(db_question)
             db.flush()
             slot.question_id = db_question.id
-            warnings = _sync_slot_warning(warnings, slot, q, level)
+            warnings = _sync_slot_warning(warnings, slot, q, slot.bloom_level)
 
         paper_row.progress_done = sum(1 for s in slots if s.question_id is not None)
         paper_row.warnings = json.dumps(warnings)

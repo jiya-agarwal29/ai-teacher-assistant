@@ -15,6 +15,7 @@ import { api } from '../services/api';
 import useBloomLevels from '../hooks/useBloomLevels';
 import { getBloomColor } from '../utils/bloomColors';
 import BloomBadge from '../components/BloomBadge';
+import { pageRefLabel } from '../utils/documentLabels';
 
 const PAGE_SIZE = 50;
 const SEARCH_DEBOUNCE_MS = 300;
@@ -179,7 +180,7 @@ function QuestionRow({ item, bloomLevels, onUpdated, onDeleted }) {
           <p className="text-xs font-semibold text-slate-800 dark:text-white">{item.question}</p>
           {item.source && (
             <p className="text-[9px] text-slate-400 dark:text-slate-500">
-              Source: {item.source.book_name}{item.source.page_number != null ? `, p.${item.source.page_number}` : ''}
+              Source: {item.source.book_name}{item.source.page_number != null ? `, ${pageRefLabel(item.source.book_name, item.source.page_number)}` : ''}
             </p>
           )}
         </div>

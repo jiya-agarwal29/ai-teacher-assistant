@@ -7,6 +7,7 @@ import MessageWithDocsLink from '../components/MessageWithDocsLink';
 import MarkdownRenderer from '../components/MarkdownRenderer';
 import BloomBadge from '../components/BloomBadge';
 import { cleanSnippetText } from '../utils/textCleanup';
+import { pageRefLabel } from '../utils/documentLabels';
 import { validateNonEmpty, validateSummarizerInput } from './aiToolsValidation';
 import { mergeRegeneratedQuestion } from './quizRegenerate';
 import {
@@ -1054,7 +1055,7 @@ export default function AITools() {
                               )}
                               {q.source && (
                                 <span className="text-[9px] font-semibold text-slate-400 dark:text-slate-500">
-                                  Source: {q.source.book_name}{q.source.page_number != null ? `, p.${q.source.page_number}` : ''}
+                                  Source: {q.source.book_name}{q.source.page_number != null ? `, ${pageRefLabel(q.source.book_name, q.source.page_number)}` : ''}
                                 </span>
                               )}
                             </div>

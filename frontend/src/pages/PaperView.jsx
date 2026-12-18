@@ -23,6 +23,7 @@ import MarkdownRenderer from '../components/MarkdownRenderer';
 import BlueprintPanel from '../components/BlueprintPanel';
 import QuestionsToReview from '../components/QuestionsToReview';
 import PaperPlanPreview from '../components/PaperPlanPreview';
+import { pageRefLabel } from '../utils/documentLabels';
 import { buildFixAllSummary } from './paperFixAll';
 import { buildGeneratingStatusLine } from './paperProgress';
 
@@ -159,7 +160,7 @@ function SwapDialog({ paperId, slot, onClose, onSwapped }) {
                   <MarkdownRenderer content={c.question} className="text-[11px] font-semibold text-slate-700 dark:text-slate-200 [&>p]:text-[11px] [&>p]:font-semibold [&>p]:my-0" />
                   {c.source && (
                     <p className="text-[9px] text-slate-400 dark:text-slate-500">
-                      {c.source.book_name}{c.source.page_number != null ? `, p.${c.source.page_number}` : ''}
+                      {c.source.book_name}{c.source.page_number != null ? `, ${pageRefLabel(c.source.book_name, c.source.page_number)}` : ''}
                     </p>
                   )}
                 </div>
@@ -380,7 +381,7 @@ function QuestionSlot({ slot, option, paperId, teacherView, bloomLevelsByKey, on
             </span>
             {q.source && (
               <span className="font-semibold text-slate-400 dark:text-slate-500">
-                {q.source.book_name}{q.source.page_number != null ? `, p.${q.source.page_number}` : ''}
+                {q.source.book_name}{q.source.page_number != null ? `, ${pageRefLabel(q.source.book_name, q.source.page_number)}` : ''}
               </span>
             )}
           </div>
@@ -681,27 +682,45 @@ export default function PaperView() {
 
   // Polls GET /papers/{id}/status every 3s while "generating"; stops on
   // unmount or once the status changes.
+  //
+  // Fix round 8, item 1: two guards against a hung/slow poll piling up --
+  // (a) `inFlight` skips starting a new poll tick while the previous one
+  // hasn't resolved yet (setInterval doesn't wait for an async callback,
+  // so a slow tick used to just pile up another overlapping fetch every
+  // 3s, each one a separate open connection competing for the browser's
+  // small per-origin connection pool); (b) an AbortController tied to
+  // this effect's own lifetime, passed as `signal`, so leaving the page
+  // or the status changing actually cancels whatever poll request is
+  // still in flight instead of leaving it to run to api.js's own timeout.
   useEffect(() => {
     if (paper?.status !== 'generating') return undefined;
     let cancelled = false;
+    let inFlight = false;
+    const controller = new AbortController();
 
     const interval = setInterval(async () => {
+      if (inFlight) return;
+      inFlight = true;
       try {
-        const statusData = await api.papers.status(id);
+        const statusData = await api.papers.status(id, { signal: controller.signal });
         if (cancelled) return;
         if (statusData.status !== 'generating') {
-          const full = await api.papers.get(id);
+          const full = await api.papers.get(id, { signal: controller.signal });
           if (!cancelled) setPaper(full);
         } else {
           setPaper((prev) => (prev ? { ...prev, ...statusData } : prev));
         }
       } catch {
-        // Transient poll failure -- try again next tick.
+        // Transient poll failure (or a cancelled request on teardown) --
+        // try again next tick, or the cleanup below has already stopped.
+      } finally {
+        inFlight = false;
       }
     }, STATUS_POLL_INTERVAL_MS);
 
     return () => {
       cancelled = true;
+      controller.abort();
       clearInterval(interval);
     };
   }, [paper?.status, id]);

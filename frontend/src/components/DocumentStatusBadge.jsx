@@ -39,7 +39,7 @@ const STATUS_CONFIG = {
  * When status is "needs_review" and bookId is given, the pill links to
  * that document's OCR review page.
  */
-export default function DocumentStatusBadge({ status, pagesTotal = 0, pagesDone = 0, sourceType = null, bookId = null }) {
+export default function DocumentStatusBadge({ status, pagesTotal = 0, pagesDone = 0, sourceType = null, bookId = null, isPptx = false }) {
   const config = STATUS_CONFIG[status] || STATUS_CONFIG.processing;
   const Icon = config.icon;
 
@@ -47,7 +47,7 @@ export default function DocumentStatusBadge({ status, pagesTotal = 0, pagesDone 
   if (status === 'processing' && pagesTotal > 0) {
     label = sourceType
       ? `Processing ${pagesDone}/${pagesTotal}`
-      : `Reading page ${pagesDone} of ${pagesTotal}`;
+      : `Reading ${isPptx ? 'slide' : 'page'} ${pagesDone} of ${pagesTotal}`;
   }
 
   const pillClassName = `inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full border text-[10px] font-bold whitespace-nowrap ${config.className}`;

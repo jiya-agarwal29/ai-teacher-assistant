@@ -521,6 +521,59 @@ def test_chat_returns_503_on_llm_unavailable(client, llm_mock_headers, monkeypat
     client.delete(f"/books/{book_id}", headers=headers)
 
 
+# --- Fix round 8, item 5: chat's per-document filter dropdown ---
+def test_chat_with_book_id_filter_scopes_retrieval_to_one_document(client, llm_mock_headers, monkeypatch):
+    # Same scoping check as test_list_questions_filters_by_document's
+    # quiz/book_ids precedent: the suite's embeddings are a deterministic
+    # fake, identical for every text (see conftest.py's
+    # _deterministic_embeddings), so this can't assert an off-topic
+    # question gets refused -- instead it asserts the sources returned for
+    # a book_id-scoped question only ever come from that one book, proving
+    # the SQL-level book_ids filter (retrieval.py's retrieve()) is what's
+    # actually restricting the search, not just the two docs happening to
+    # rank differently.
+    import llm as llm_module
+
+    headers = llm_mock_headers
+    book_a_id = _upload_water_cycle_doc(client, headers, "chat_filter_doc_a.txt")
+    book_b_id = _upload_water_cycle_doc(client, headers, "chat_filter_doc_b.txt")
+
+    monkeypatch.setattr(
+        llm_module, "generate",
+        lambda prompt, **kw: "Water evaporates due to heat from the sun [1]."
+    )
+
+    res_a = client.post(
+        "/chat", headers=headers,
+        json={"question": "What causes evaporation?", "book_id": book_a_id}
+    )
+    assert res_a.status_code == 200
+    data_a = res_a.json()
+    assert len(data_a["sources"]) >= 1
+    assert all(s["book_name"] == "chat_filter_doc_a.txt" for s in data_a["sources"])
+
+    res_b = client.post(
+        "/chat", headers=headers,
+        json={"question": "What causes evaporation?", "book_id": book_b_id}
+    )
+    assert res_b.status_code == 200
+    data_b = res_b.json()
+    assert len(data_b["sources"]) >= 1
+    assert all(s["book_name"] == "chat_filter_doc_b.txt" for s in data_b["sources"])
+
+    client.delete(f"/books/{book_a_id}", headers=headers)
+    client.delete(f"/books/{book_b_id}", headers=headers)
+
+
+def test_chat_with_unknown_book_id_is_rejected(client, llm_mock_headers):
+    headers = llm_mock_headers
+    res = client.post(
+        "/chat", headers=headers,
+        json={"question": "What do bees do?", "book_id": 999999999}
+    )
+    assert res.status_code == 422
+
+
 # --- Fix round 2, item 10: friendlier refusal wording ---
 def test_not_enough_info_answer_is_friendlier_than_old_flat_refusal():
     assert main.NOT_ENOUGH_INFO_ANSWER == "I couldn't find this in your documents. Try uploading notes that cover it."
@@ -3023,7 +3076,7 @@ def test_generate_quiz_checker_unavailable_leaves_questions_unchecked(client, ph
 
     questions = [
         {"id": 1, "type": "true_false", "bloom_level": "remember",
-         "question": "True or False: evaporation is caused by heat.",
+         "question": "True or False: evaporation is caused by heat, the step before condensation.",
          "options": ["True", "False"], "correctAnswer": "A",
          "explanation": "Explained in source 1.", "source_index": 1},
         {"id": 2, "type": "short_answer", "bloom_level": "understand",
@@ -3183,6 +3236,39 @@ def test_quiz_prompt_rules_ask_for_short_2_to_3_line_questions():
     assert "2-3 lines" in rules
 
 
+# --- Fix round 8, item 12: no "based on the source text"-style phrases in
+# student-facing question text, and no factually wrong premise baked into
+# a question's own stem. ---
+def test_quiz_prompt_rules_ban_based_on_source_phrases_and_wrong_premises():
+    rules = main.QUIZ_PROMPT_RULES.lower()
+    assert "based on the source" in rules
+    assert "technically correct" in rules
+
+
+def test_answer_key_check_catches_a_wrong_premise_in_the_stem():
+    instructions = main.ANSWER_KEY_CHECK_INSTRUCTIONS.lower()
+    assert "wrong premise" in instructions
+    assert "execution time" in instructions  # the live re-test's own example
+
+
+# --- Fix round 8, item 11: a 5+ mark answer must actually be written out
+# in full, covering every marking-scheme point -- not just a one-liner. ---
+def test_answer_length_rule_scales_with_marks():
+    assert "pad it" in main._answer_length_rule(1)
+    mid = main._answer_length_rule(4).lower()
+    assert "complete sentences" in mid
+    high = main._answer_length_rule(10).lower()
+    assert "critical" in high
+    assert "every point" in high
+    assert "one-line" in high or "single-sentence" in high
+
+
+def test_answer_key_check_flags_a_too_short_answer_as_wrong_answer():
+    instructions = main.ANSWER_KEY_CHECK_INSTRUCTIONS.lower()
+    assert "too short" in instructions
+    assert "marking_scheme" in main.ANSWER_KEY_CHECK_INSTRUCTIONS
+
+
 # --- Fix round 4, item 4: an Apply/Analyze question that quietly reused
 # the sources' own example is regenerated through the same mismatch path
 # as a wrong Bloom level -- inside the existing classifier call, no extra
@@ -3196,7 +3282,7 @@ def test_apply_question_reusing_the_sources_example_is_regenerated(client, phase
     book_id = _upload_water_cycle_doc(client, headers, "reused_example.txt")
 
     initial = [
-        _bloom_fix_question(1, "true_false", "remember", "True or False: heat causes evaporation.", "A"),
+        _bloom_fix_question(1, "true_false", "remember", "True or False: heat causes evaporation, the step before condensation.", "A"),
         _bloom_fix_question(
             2, "short_answer", "understand", "Explain why water evaporates due to heat from the sun.",
             "Heat energy turns liquid water into vapor."
@@ -3267,7 +3353,7 @@ def test_apply_question_with_a_genuinely_new_scenario_is_kept_as_is(client, phas
     book_id = _upload_water_cycle_doc(client, headers, "new_scenario.txt")
 
     initial = [
-        _bloom_fix_question(1, "true_false", "remember", "True or False: heat causes evaporation.", "A"),
+        _bloom_fix_question(1, "true_false", "remember", "True or False: heat causes evaporation, the step before condensation.", "A"),
         _bloom_fix_question(
             2, "short_answer", "understand", "Explain why water evaporates due to heat from the sun.",
             "Heat energy turns liquid water into vapor."
@@ -3321,7 +3407,7 @@ def test_reused_example_flag_is_ignored_outside_apply_and_analyze(client, phase4
     book_id = _upload_water_cycle_doc(client, headers, "remember_reused_ignored.txt")
 
     initial = [
-        _bloom_fix_question(1, "true_false", "remember", "True or False: heat causes evaporation.", "A"),
+        _bloom_fix_question(1, "true_false", "remember", "True or False: heat causes evaporation, the step before condensation.", "A"),
         _bloom_fix_question(
             2, "short_answer", "understand", "Explain why water evaporates due to heat from the sun.",
             "Heat energy turns liquid water into vapor."
@@ -3372,7 +3458,7 @@ def test_generate_quiz_top_up_fills_a_missing_level(client, phase4b_headers, mon
     # The initial batch covers remember/understand/apply but leaves analyze
     # completely missing even though it was requested.
     initial = [
-        _bloom_fix_question(1, "true_false", "remember", "True or False: heat causes evaporation.", "A"),
+        _bloom_fix_question(1, "true_false", "remember", "True or False: heat causes evaporation, the step before condensation.", "A"),
         _bloom_fix_question(2, "short_answer", "understand", "Explain condensation in your own words.", "Water vapor cools into droplets."),
         _bloom_fix_question(3, "scenario", "apply", "A hiker sees clouds. Apply the water cycle to explain why.", "Condensation is occurring."),
     ]
@@ -3435,7 +3521,7 @@ def test_generate_quiz_top_up_still_short_adds_a_warning_without_retrying(client
     book_id = _upload_water_cycle_doc(client, headers, "bloom_topup_short.txt")
 
     initial = [
-        _bloom_fix_question(1, "true_false", "remember", "True or False: heat causes evaporation.", "A"),
+        _bloom_fix_question(1, "true_false", "remember", "True or False: heat causes evaporation, the step before condensation.", "A"),
         _bloom_fix_question(2, "short_answer", "understand", "Explain condensation in your own words.", "Water vapor cools into droplets."),
         _bloom_fix_question(3, "scenario", "apply", "A hiker sees clouds. Apply the water cycle to explain why.", "Condensation is occurring."),
     ]
@@ -3475,7 +3561,7 @@ def test_generate_quiz_no_top_up_call_when_nothing_is_missing(client, phase4b_he
     book_id = _upload_water_cycle_doc(client, headers, "bloom_topup_not_needed.txt")
 
     full_batch = [
-        _bloom_fix_question(1, "true_false", "remember", "True or False: heat causes evaporation.", "A"),
+        _bloom_fix_question(1, "true_false", "remember", "True or False: heat causes evaporation, the step before condensation.", "A"),
         _bloom_fix_question(2, "short_answer", "understand", "Explain condensation in your own words.", "Water vapor cools into droplets."),
         _bloom_fix_question(3, "scenario", "apply", "A hiker sees clouds. Apply the water cycle to explain why.", "Condensation is occurring."),
     ]
@@ -3516,7 +3602,7 @@ def test_generate_quiz_logs_step_timing_and_ai_call_count(client, phase4b_header
     book_id = _upload_water_cycle_doc(client, headers, "bloom_timing_log.txt")
 
     full_batch = [
-        _bloom_fix_question(1, "true_false", "remember", "True or False: heat causes evaporation.", "A"),
+        _bloom_fix_question(1, "true_false", "remember", "True or False: heat causes evaporation, the step before condensation.", "A"),
         _bloom_fix_question(2, "short_answer", "understand", "Explain condensation in your own words.", "Water vapor cools into droplets."),
         _bloom_fix_question(3, "scenario", "apply", "A hiker sees clouds. Apply the water cycle to explain why.", "Condensation is occurring."),
     ]
@@ -3565,7 +3651,7 @@ def test_generate_quiz_saves_questions_and_question_crud_lifecycle(
 
     questions = [
         {"id": 1, "type": "true_false", "bloom_level": "remember",
-         "question": "True or False: evaporation is caused by heat from the sun.",
+         "question": "True or False: evaporation is caused by heat from the sun, the step before condensation.",
          "options": ["True", "False"], "correctAnswer": "A",
          "explanation": "Explained in source 1.", "source_index": 1},
         {"id": 2, "type": "short_answer", "bloom_level": "understand",
@@ -3773,7 +3859,7 @@ def test_generate_quiz_logs_drop_reasons_without_leaking_question_text(client, p
     valid_questions = [
         _bloom_fix_question(1, "scenario", "analyze", "Compare the processes of evaporation and condensation.", "They are reverse phase changes of water."),
         _bloom_fix_question(2, "scenario", "analyze", "Examine how temperature differences drive the water cycle.", "Temperature differences drive evaporation and condensation."),
-        _bloom_fix_question(3, "scenario", "analyze", "Analyze why groundwater levels change seasonally.", "Seasonal infiltration and evaporation change groundwater levels."),
+        _bloom_fix_question(3, "scenario", "analyze", "Analyze why groundwater levels change seasonally, long after clouds release precipitation.", "Seasonal infiltration and evaporation change groundwater levels."),
     ]
     # Dropped for a known reason (true_false isn't an allowed type at
     # "analyze") -- its question text carries a marker that must never
@@ -3830,15 +3916,36 @@ def test_list_questions_filters_by_document(client, phase4b_headers, monkeypatch
     book_a_id = _upload_water_cycle_doc(client, headers, "bank_filter_doc_a.txt")
     book_b_id = _upload_water_cycle_doc(client, headers, "bank_filter_doc_b.txt")
 
+    # Fix round 8: distinct phrasing per question (not a shared "Doc A/B
+    # filter question N" template) -- that template's own word overlap
+    # alone was enough to trip the near-duplicate Jaccard check between
+    # every pair in the same batch, regardless of this test's actual
+    # subject. Real water-cycle vocabulary is still included so each
+    # question also clears the grounding check.
     seed_a = [
-        _bloom_fix_question(1, "true_false", "remember", "Doc A filter question one.", "A"),
-        _bloom_fix_question(2, "short_answer", "understand", "Doc A filter question two.", "Answer."),
-        _bloom_fix_question(3, "scenario", "apply", "Doc A filter question three.", "Answer."),
+        _bloom_fix_question(1, "true_false", "remember", "True or False: heat from the sun causes water to evaporate from oceans.", "A"),
+        _bloom_fix_question(
+            2, "short_answer", "understand", "Explain how tiny droplets gather together to form clouds.",
+            "Answer."
+        ),
+        _bloom_fix_question(
+            3, "scenario", "apply", "A town's wells draw on groundwater stored underground in aquifers -- how does rain replenish that supply?",
+            "Answer."
+        ),
     ]
     seed_b = [
-        _bloom_fix_question(1, "true_false", "remember", "Doc B filter question one.", "A"),
-        _bloom_fix_question(2, "short_answer", "understand", "Doc B filter question two.", "Answer."),
-        _bloom_fix_question(3, "scenario", "apply", "Doc B filter question three.", "Answer."),
+        _bloom_fix_question(
+            1, "true_false", "remember", "True or False: water vapor cools and turns into droplets during condensation.", "A"
+        ),
+        _bloom_fix_question(
+            2, "short_answer", "understand",
+            "Explain why precipitation can fall as rain, snow, sleet, or hail.", "Answer."
+        ),
+        _bloom_fix_question(
+            3, "scenario", "apply",
+            "A gardener notices water vapor leaving a plant's leaves and roots on a hot day -- how does transpiration explain this?",
+            "Answer."
+        ),
     ]
     state = {"seed": seed_a}
 
@@ -3948,9 +4055,18 @@ def test_list_questions_filters_by_multiple_levels(client, phase4b_headers, monk
     book_id = _upload_water_cycle_doc(client, headers, "bloom_multilevel_filter.txt")
 
     seed = [
-        _bloom_fix_question(1, "true_false", "remember", "Multilevel filter remember question.", "A"),
-        _bloom_fix_question(2, "short_answer", "understand", "Multilevel filter understand question.", "Answer."),
-        _bloom_fix_question(3, "scenario", "apply", "Multilevel filter apply question.", "Answer."),
+        _bloom_fix_question(
+            1, "true_false", "remember", "Multilevel filter remember question about heat warming the Earth's surface.",
+            "A"
+        ),
+        _bloom_fix_question(
+            2, "short_answer", "understand",
+            "Multilevel filter understand question about condensation forming tiny droplets.", "Answer."
+        ),
+        _bloom_fix_question(
+            3, "scenario", "apply",
+            "Multilevel filter apply question about groundwater stored in aquifers underground.", "Answer."
+        ),
     ]
 
     def fake_generate_json(prompt, schema, system=None):
@@ -4105,10 +4221,23 @@ def _seed_three_questions_and_get_apply_target(client, headers, monkeypatch, fil
     main.limiter.reset()
     book_id = _upload_water_cycle_doc(client, headers, filename)
 
+    # Fix round 8: real water-cycle vocabulary (for the grounding check)
+    # and genuinely distinct phrasing per question (so the shared-
+    # template wording itself doesn't trip the near-duplicate Jaccard
+    # check between these three).
     seed = [
-        _bloom_fix_question(1, "true_false", "remember", "Original remember question text.", "A"),
-        _bloom_fix_question(2, "short_answer", "understand", "Original understand question text.", "Original understand answer."),
-        _bloom_fix_question(3, "scenario", "apply", "Original apply question text.", "Original apply answer."),
+        _bloom_fix_question(
+            1, "true_false", "remember", "True or False: heat from the sun causes water to evaporate from oceans.", "A"
+        ),
+        _bloom_fix_question(
+            2, "short_answer", "understand", "Explain how tiny droplets gather together to form clouds.",
+            "Water vapor cools and clumps into droplets."
+        ),
+        _bloom_fix_question(
+            3, "scenario", "apply",
+            "A town's wells draw on groundwater stored underground in aquifers -- how does rain replenish that supply?",
+            "Rain infiltrates the soil and seeps down into the aquifers."
+        ),
     ]
 
     def fake_generate_json(prompt, schema, system=None):
@@ -4361,7 +4490,7 @@ def test_questions_summary_counts(client, phase4d_headers, monkeypatch):
     # once_then_flags_remaining keeps this test about /questions/summary's
     # own counting, not an accidental near-duplicate interaction.
     initial = [
-        _bloom_fix_question(1, "true_false", "remember", "True or False: heat causes evaporation.", "A"),
+        _bloom_fix_question(1, "true_false", "remember", "True or False: heat causes evaporation, the step before condensation.", "A"),
         _bloom_fix_question(2, "short_answer", "understand", "Explain condensation in your own words.", "Water vapor cools into droplets."),
         _bloom_fix_question(
             3, "scenario", "apply",
@@ -4428,7 +4557,7 @@ def test_generate_quiz_drops_near_duplicate_and_tops_up(client, phase4b_headers,
     # question ("rivers" vs "lakes" is the only real difference) -- high
     # enough word overlap to trip the Jaccard near-duplicate check.
     initial = [
-        _bloom_fix_question(1, "true_false", "remember", "True or False: heat causes evaporation.", "A"),
+        _bloom_fix_question(1, "true_false", "remember", "True or False: heat causes evaporation, the step before condensation.", "A"),
         _bloom_fix_question(
             2, "short_answer", "understand",
             "Explain why water evaporates from oceans and rivers due to heat from the sun.",
@@ -4614,6 +4743,130 @@ def test_drop_near_duplicates_already_used_texts_defaults_to_no_change(monkeypat
     questions = [{"id": 1, "question": "Q1"}, {"id": 2, "question": "Q2 with totally different words"}]
     result = main._drop_near_duplicates(questions, [])
     assert [q["id"] for q in result] == [1, 2]
+
+
+# --- Fix round 8, item 9: EITHER/OR alternative slots are always
+# compared for a near-duplicate, even with zero shared vocabulary. ---
+def test_drop_near_duplicates_force_pairs_catches_duplicate_with_no_shared_vocabulary(monkeypatch):
+    import numpy as np
+    import embeddings
+
+    # Deliberately no shared real vocabulary at all -- on its own this
+    # pair would never even reach the embedding check (see
+    # test_drop_near_duplicates_never_escalates_without_shared_vocabulary
+    # above), but an EITHER/OR pair is forced into it regardless, since
+    # two alternatives worded completely differently are still just as
+    # much a duplicate if they're really asking the same thing.
+    q1 = "Sketch a diagram illustrating how a derived class overrides a base class method."
+    q2 = "A student is building a shape library. Explain the design choice they should make."
+    assert not main._shares_grounding_terms(q1, q2)
+    questions = [{"id": 1, "question": q1}, {"id": 2, "question": q2}]
+
+    def fake_embed_documents(texts, max_wait_seconds=None, on_batch_done=None):
+        return np.array([[1.0, 0.0] for _ in texts])
+
+    monkeypatch.setattr(embeddings, "embed_documents", fake_embed_documents)
+
+    drop_log = []
+    result = main._drop_near_duplicates(questions, drop_log, force_pairs={(0, 1)})
+
+    assert [q["id"] for q in result] == [1]
+    assert "too similar to another question in this quiz" in drop_log
+
+
+def test_drop_near_duplicates_without_force_pairs_still_skips_unrelated_questions(monkeypatch):
+    # Same two questions as above, but without force_pairs -- confirms
+    # the new parameter is strictly opt-in and changes nothing for every
+    # existing caller (the plain Quiz Builder, which never passes it).
+    import embeddings
+
+    q1 = "Sketch a diagram illustrating how a derived class overrides a base class method."
+    q2 = "A student is building a shape library. Explain the design choice they should make."
+    questions = [{"id": 1, "question": q1}, {"id": 2, "question": q2}]
+
+    def fail_if_called(texts, max_wait_seconds=None, on_batch_done=None):
+        pytest.fail("no shared vocabulary and no force_pairs -- embeddings should never be called")
+
+    monkeypatch.setattr(embeddings, "embed_documents", fail_if_called)
+
+    result = main._drop_near_duplicates(questions, [])
+    assert [q["id"] for q in result] == [1, 2]
+
+
+class _FakeEitherOrSlot:
+    def __init__(self, number, option):
+        self.number = number
+        self.option = option
+
+
+def test_either_or_force_pairs_matches_up_option_a_and_b_by_slot_number():
+    slot_12a = _FakeEitherOrSlot("12", "a")
+    slot_12b = _FakeEitherOrSlot("12", "b")
+    slot_13 = _FakeEitherOrSlot("13", None)  # a plain, non-alternative slot
+    slot_windows = [(slot_12a, object()), (slot_12b, object()), (slot_13, object())]
+
+    questions = [
+        {"id": 1, "question": "Q for 12(a)", "source_index": 1},
+        {"id": 2, "question": "Q for 13", "source_index": 3},
+        {"id": 3, "question": "Q for 12(b)", "source_index": 2},
+    ]
+
+    assert main._either_or_force_pairs(questions, slot_windows) == {(0, 2)}
+
+
+def test_either_or_force_pairs_empty_when_no_either_or_slots():
+    slot_13 = _FakeEitherOrSlot("13", None)
+    slot_14 = _FakeEitherOrSlot("14", None)
+    slot_windows = [(slot_13, object()), (slot_14, object())]
+    questions = [
+        {"id": 1, "question": "Q for 13", "source_index": 1},
+        {"id": 2, "question": "Q for 14", "source_index": 2},
+    ]
+
+    assert main._either_or_force_pairs(questions, slot_windows) == set()
+
+
+class _FakePageContent:
+    def __init__(self, content):
+        self.content = content
+
+
+# --- Fix round 8, item 10: the Quiz Builder's own grounding check --
+# a question's answer must share real vocabulary with SOME retrieved
+# chunk, not just whatever source_index it happened to cite. ---
+def test_filter_grounded_in_any_drops_a_question_with_no_real_overlap_with_any_source():
+    top_pages = [
+        (0.9, _FakePageContent("AI calls dropped from 9 to 5 after the change.")),
+        (0.5, _FakePageContent("The paper also covers memory usage and latency.")),
+    ]
+    questions = [
+        {
+            "id": 1, "question": "Why did the number of AI calls drop from 9 to 5?",
+            "correctAnswer": "Because responses were batched across multiple questions per request.",
+        },
+    ]
+
+    drop_log = []
+    result = main._filter_grounded_in_any(questions, top_pages, drop_log)
+
+    assert result == []
+    assert "not grounded in the retrieved sources" in drop_log
+
+
+def test_filter_grounded_in_any_keeps_a_question_grounded_in_any_retrieved_chunk():
+    # The question's own source_index-like association is irrelevant here --
+    # it only needs to overlap with ANY of the retrieved chunks, not
+    # specifically the first one.
+    top_pages = [
+        (0.9, _FakePageContent("Unrelated chunk about memory usage and latency.")),
+        (0.5, _FakePageContent("AI calls dropped from 9 to 5 after the change.")),
+    ]
+    questions = [
+        {"id": 1, "question": "How many AI calls were made?", "correctAnswer": "The number dropped to 5."},
+    ]
+
+    result = main._filter_grounded_in_any(questions, top_pages, [])
+    assert [q["id"] for q in result] == [1]
 
 
 # -----------------------------
@@ -6276,6 +6529,55 @@ def test_generate_paper_either_or_pair_uses_different_units_of_same_book(client,
         assert set(units) == {"unit 1", "unit 2"}
     finally:
         db.close()
+
+
+def test_generate_paper_merges_same_book_different_levels_into_one_call(client, phase5b_headers, monkeypatch):
+    """
+    Fix round 8, item 13: two Bloom levels at the same marks value, same
+    book, used to be two separate groups -- each its own generate_json
+    call -- purely because of how the groups dict was keyed. They should
+    now share ONE call (a multi-level prompt), cutting the paper's total
+    AI call count without changing which slots get filled.
+    """
+    import llm as llm_module
+
+    headers = phase5b_headers
+    book_id = _upload_paper_doc(client, headers)
+
+    pattern = {
+        "key": "merge_test", "name": "Merge Test Pattern", "duration_minutes": 30, "paper_kind": "written",
+        "sections": [{
+            "key": "A", "title": "Section A", "instructions": "Answer all.",
+            "marks_each": 5, "num_questions": 4, "choice": "none",
+        }],
+    }
+    bloom_targets = {"remember": 0, "understand": 50, "apply": 50, "analyze": 0, "evaluate": 0, "create": 0}
+    paper_data = _create_paper(
+        client, headers, [book_id], pattern=pattern, bloom_targets=bloom_targets, title="Merge Test Paper"
+    )
+
+    base_fake = _make_paper_llm_fake(monkeypatch)
+    generation_calls = []
+
+    def counting_fake(prompt, schema, system=None):
+        if schema is not main.CLASSIFIER_SCHEMA and schema is not main.QUALITY_CHECK_SCHEMA:
+            generation_calls.append(prompt)
+        return base_fake(prompt, schema, system=system)
+
+    monkeypatch.setattr(llm_module, "generate_json", counting_fake)
+    main.limiter.reset()
+    res = client.post(f"/papers/{paper_data['id']}/generate", headers=headers)
+    assert res.status_code == 202, res.text
+
+    detail = client.get(f"/papers/{paper_data['id']}", headers=headers).json()
+    assert all(s["question"] is not None for s in detail["slots"])
+    levels = {s["bloom_level"] for s in detail["slots"]}
+    assert levels == {"understand", "apply"}
+
+    # One merged call instead of one per level -- the two bullets both
+    # appear in that single prompt.
+    assert len(generation_calls) == 1
+    assert "understand" in generation_calls[0].lower() and "apply" in generation_calls[0].lower()
 
 
 # --- Fix round 6, item 9: a section's own unit_hint pins its slots to

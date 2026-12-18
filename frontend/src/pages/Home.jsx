@@ -3,6 +3,7 @@ import { Link, useNavigate } from 'react-router-dom';
 import { api } from '../services/api';
 import { useAuth } from '../hooks/useAuth';
 import DocumentStatusBadge from '../components/DocumentStatusBadge';
+import { isPptxBook } from '../utils/documentLabels';
 import {
   FileText,
   MessageSquare,
@@ -401,7 +402,7 @@ export default function Home() {
                       </div>
                     </div>
                     <div className="flex items-center gap-2 shrink-0" onClick={(e) => e.stopPropagation()}>
-                      <DocumentStatusBadge status={book.status} pagesTotal={book.pages_total} pagesDone={book.pages_done} sourceType={book.source_type} bookId={book.id} />
+                      <DocumentStatusBadge status={book.status} pagesTotal={book.pages_total} pagesDone={book.pages_done} sourceType={book.source_type} bookId={book.id} isPptx={isPptxBook(book.name)} />
                       {book.status === 'failed' && (
                         <button
                           onClick={() => handleRetryBook(book.id)}

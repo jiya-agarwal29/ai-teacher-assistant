@@ -2,6 +2,7 @@ import { useState, useEffect, useRef, useCallback } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
 import { api } from '../services/api';
 import DocumentStatusBadge from '../components/DocumentStatusBadge';
+import { isPptxBook } from '../utils/documentLabels';
 import {
   Upload,
   Search,
@@ -340,7 +341,7 @@ export default function Documents() {
                   </div>
                 </div>
                 <div onClick={(e) => e.stopPropagation()}>
-                  <DocumentStatusBadge status={book.status} pagesTotal={book.pages_total} pagesDone={book.pages_done} sourceType={book.source_type} bookId={book.id} />
+                  <DocumentStatusBadge status={book.status} pagesTotal={book.pages_total} pagesDone={book.pages_done} sourceType={book.source_type} bookId={book.id} isPptx={isPptxBook(book.name)} />
                 </div>
               </div>
 
