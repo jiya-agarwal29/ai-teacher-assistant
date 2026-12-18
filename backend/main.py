@@ -424,6 +424,21 @@ MATH_PLAIN_TEXT_RULE = (
     "x + 1, 2^6) -- never use LaTeX or '$...$' delimiters."
 )
 
+# Fix round 9, item 3: a live re-test found a C++ answer losing the
+# quotes around a string literal (cout << "Playing video" << endl; came
+# back without them) and a numbered-list answer losing its numbering --
+# both are markdown the frontend renders properly (MarkdownRenderer), but
+# only if the model actually writes real markdown (a fenced ```code```
+# block, a genuine "1. "/"2. " list) and keeps code character-for-
+# character exact rather than retyping or paraphrasing it.
+CODE_AND_LIST_FORMATTING_RULE = (
+    "If an answer or explanation includes code, write it inside a "
+    "fenced code block (```language ... ```) and copy it EXACTLY -- "
+    "every quote mark, operator, and character -- never retype, "
+    "reformat, or paraphrase code. Write a numbered list as real "
+    "markdown list items (\"1. \", \"2. \", ...), one per line."
+)
+
 
 def _pending_documents_message_or_none(db: Session, user_id: int):
     """
@@ -642,7 +657,8 @@ QUIZ_PROMPT_RULES = (
     "never sees which source chunk a question came from, so these phrases "
     "are meaningless to them; just ask the question directly. Every fact "
     "or technical claim stated as PART OF the question's own premise "
-    f"(not just its answer) must itself be technically correct. {MATH_PLAIN_TEXT_RULE}"
+    f"(not just its answer) must itself be technically correct. {MATH_PLAIN_TEXT_RULE} "
+    f"{CODE_AND_LIST_FORMATTING_RULE}"
 )
 
 # A question's Bloom level is chosen when it's written (here, by the prompt
@@ -1517,7 +1533,10 @@ ANSWER_KEY_CHECK_INSTRUCTIONS = (
     "several points) even if every point it DOES mention is correct -- "
     "also return corrected_answer (and corrected_marking_scheme if marks "
     "were given) with the fix, writing the fix out in full, covering "
-    "every marking-scheme point as its own sentence, never just a list.\n"
+    "every marking-scheme point as its own sentence, never just a list. "
+    "If the ORIGINAL answer already contains code, keep that code exactly "
+    "as written (every quote mark, operator, and character) in "
+    "corrected_answer -- never retype, reformat, or paraphrase it.\n"
     "- \"circular\": the answer just repeats/rephrases the question's own "
     "stem instead of actually answering it.\n"
     "- \"unsupported\": the question asks about a fact, term, or option "
@@ -4714,6 +4733,37 @@ def _resolve_unit_weights(db: Session, books: list, unit_weighting: str, custom_
     return {book.id: 1 for book in books}  # "equal"
 
 
+# Fix round 9, item 2: a rough, deliberately conservative estimate of how
+# many genuinely distinct questions the chosen documents can support --
+# surfaced as a paper-creation warning so a teacher sees it BEFORE
+# spending minutes generating a paper whose pattern needs more than the
+# content can give (a live re-test: a 3-page/9-chunk document only
+# managed 19 distinct questions for a 28-slot paper once near-duplicate
+# dedup kicked in). ~2 distinct questions per chunk matches that same
+# re-test's own ratio (19 / 9 ~= 2.1) -- not exact, just enough to flag a
+# mismatch too big to be a fluke; the teacher can still continue anyway.
+QUESTIONS_PER_CHUNK_CAPACITY_ESTIMATE = 2
+
+
+def _estimate_question_capacity(db: Session, book_ids: list) -> int:
+    chunk_count = (
+        db.query(Page)
+        .filter(Page.book_id.in_(book_ids), Page.is_front_matter.is_(False))
+        .count()
+    )
+    return chunk_count * QUESTIONS_PER_CHUNK_CAPACITY_ESTIMATE
+
+
+def _capacity_warning(capacity: int, slots_needed: int) -> str | None:
+    if slots_needed <= capacity:
+        return None
+    return (
+        f"These documents can support about {capacity} distinct questions, but this "
+        f"paper's pattern needs {slots_needed}. Add more documents or reduce the "
+        "number of questions, or continue anyway and some slots may stay empty."
+    )
+
+
 def _slot_label(slot: "PaperQuestion") -> str:
     option_suffix = f" ({slot.option})" if slot.option else ""
     return f"Section '{slot.section}' question {slot.number}{option_suffix}"
@@ -5362,6 +5412,12 @@ def create_paper(
 
     result = paper.plan_paper(pattern, bloom_targets, units)
 
+    capacity_warning = _capacity_warning(
+        _estimate_question_capacity(db, [book.id for book in books]), len(result["plan"])
+    )
+    if capacity_warning:
+        result["warnings"].append(capacity_warning)
+
     paper_row = Paper(
         user_id=current_user.id,
         title=payload.title,
@@ -5584,6 +5640,36 @@ def _sync_slot_warning(warnings: list, slot: PaperQuestion, q: dict, intended_le
             f"not the intended {bloom.get_level(intended_level).label}."
         )
     return warnings
+
+
+def _take_question_matching_slot(initial: dict | None, leftovers: list, slot: PaperQuestion, drop_log: list = None):
+    """
+    Fix round 9, item 1: the hard check before a question is saved into
+    `slot` -- `initial` (or, failing that, the next candidate popped off
+    `leftovers`) must actually belong to `slot`: the same bloom_level AND
+    marks, AND a marking_scheme that itself sums to exactly `slot.marks`.
+    A merged multi-(level, marks) batch (Fix round 8, item 13) is already
+    expected to only ever offer candidates matching `slot`'s own key here
+    (the caller groups both sides by (bloom_level, marks) first), so this
+    is a belt-and-suspenders catch for a self-inconsistent marking_scheme
+    slipping through some other path -- never silently saves a mismatched
+    question just because it was next in line. Returns the first
+    candidate that passes, or None if nothing does (the slot is left
+    empty with a warning, same as a candidate never existing at all).
+    """
+    candidate = initial
+    while candidate is not None:
+        scheme_total = sum(p.get("marks", 0) for p in (candidate.get("marking_scheme") or []))
+        if (
+            candidate.get("bloom_level") == slot.bloom_level
+            and candidate.get("marks") == slot.marks
+            and scheme_total == slot.marks
+        ):
+            return candidate
+        if drop_log is not None:
+            drop_log.append("question's level/marks didn't match its slot -- skipped")
+        candidate = leftovers.pop(0) if leftovers else None
+    return candidate
 
 
 def _generate_one_question_for_slot(
@@ -5848,52 +5934,72 @@ def generate_paper(db: Session, paper_row: Paper) -> None:
                 "; ".join(f"dropped {c}: {r}" for r, c in reason_counts.items())
             )
 
-        # Match each returned question back to the slot whose window it
-        # was (self-reported, via source_index) grounded in; anything left
-        # over fills whatever slot in this group is still unmatched, in
-        # order. A slot nothing is left for just stays empty (warning).
-        by_source_index = {}
-        leftovers = []
+        # Fix round 9, item 1: a merged batch (Fix round 8, item 13) can
+        # hold several (bloom_level, marks) pairs at once -- matching
+        # purely by source_index/leftover-fill across the WHOLE batch (the
+        # old logic, still correct for a single-pair batch) could hand a
+        # 5- or 10-mark question to a slot whose own marks is 2, exactly
+        # the live re-test's Q5/Q7/Q8/Q14/Q16/Q17/Q19/Q20 mix-up. Grouping
+        # both `slot_windows` and `questions` by their own (bloom_level,
+        # marks) BEFORE matching keeps every question in its own lane --
+        # the same guarantee a single (level, marks) group gave "for
+        # free" before merging existed -- while still matching each
+        # lane's slots to their own window via source_index/leftover-fill
+        # exactly as before. `global_idx` keeps each slot_windows entry's
+        # position in the ORIGINAL list (source_index is 1-based into the
+        # whole merged batch's numbered sources, not into one lane).
+        slot_windows_by_key = {}
+        for global_idx, (slot, window) in enumerate(slot_windows, start=1):
+            key = (slot.bloom_level, slot.marks)
+            slot_windows_by_key.setdefault(key, []).append((global_idx, slot, window))
+
+        questions_by_key = {}
         for q in questions:
-            idx = q.get("source_index")
-            if isinstance(idx, int) and 1 <= idx <= len(slot_windows) and idx not in by_source_index:
-                by_source_index[idx] = q
-            else:
-                leftovers.append(q)
+            key = (q.get("bloom_level"), q.get("marks"))
+            questions_by_key.setdefault(key, []).append(q)
 
         group_had_duplicate_drop = any("too similar" in reason for reason in drop_log)
-        for idx, (slot, window) in enumerate(slot_windows, start=1):
-            q = by_source_index.pop(idx, None)
-            if q is None and leftovers:
-                q = leftovers.pop(0)
-            if q is None:
-                warnings = _clear_slot_warnings(warnings, slot)
-                warnings.append(f"{_slot_label(slot)}: couldn't generate a question for this slot.")
-                if group_had_duplicate_drop:
-                    duplicate_drops_by_book[book_id] = duplicate_drops_by_book.get(book_id, 0) + 1
-                continue
+        for key, entries in slot_windows_by_key.items():
+            by_source_index = {}
+            leftovers = []
+            for q in questions_by_key.get(key, []):
+                idx = q.get("source_index")
+                if isinstance(idx, int) and any(idx == g for g, _, _ in entries) and idx not in by_source_index:
+                    by_source_index[idx] = q
+                else:
+                    leftovers.append(q)
 
-            db_question = Question(
-                user_id=paper_row.user_id,
-                book_id=window.book_id,
-                page_id=window.id,
-                topic=topic,
-                type=q["type"],
-                bloom_level=q["bloom_level"],
-                bloom_check=q["bloom_check"],
-                detected_level=q.get("detected_level"),
-                question=q["question"],
-                options=json.dumps(q["options"]) if q.get("options") else None,
-                correct_answer=q["correctAnswer"],
-                explanation=q["explanation"],
-                marks=q["marks"],
-                marking_scheme=json.dumps(q["marking_scheme"]),
-                duplicate_of_id=duplicate_of_by_text.get(q["question"]),
-            )
-            db.add(db_question)
-            db.flush()
-            slot.question_id = db_question.id
-            warnings = _sync_slot_warning(warnings, slot, q, slot.bloom_level)
+            for global_idx, slot, window in entries:
+                initial = by_source_index.pop(global_idx, None)
+                q = _take_question_matching_slot(initial, leftovers, slot, drop_log)
+                if q is None:
+                    warnings = _clear_slot_warnings(warnings, slot)
+                    warnings.append(f"{_slot_label(slot)}: couldn't generate a question for this slot.")
+                    if group_had_duplicate_drop:
+                        duplicate_drops_by_book[book_id] = duplicate_drops_by_book.get(book_id, 0) + 1
+                    continue
+
+                db_question = Question(
+                    user_id=paper_row.user_id,
+                    book_id=window.book_id,
+                    page_id=window.id,
+                    topic=topic,
+                    type=q["type"],
+                    bloom_level=q["bloom_level"],
+                    bloom_check=q["bloom_check"],
+                    detected_level=q.get("detected_level"),
+                    question=q["question"],
+                    options=json.dumps(q["options"]) if q.get("options") else None,
+                    correct_answer=q["correctAnswer"],
+                    explanation=q["explanation"],
+                    marks=q["marks"],
+                    marking_scheme=json.dumps(q["marking_scheme"]),
+                    duplicate_of_id=duplicate_of_by_text.get(q["question"]),
+                )
+                db.add(db_question)
+                db.flush()
+                slot.question_id = db_question.id
+                warnings = _sync_slot_warning(warnings, slot, q, slot.bloom_level)
 
         paper_row.progress_done = sum(1 for s in slots if s.question_id is not None)
         paper_row.warnings = json.dumps(warnings)

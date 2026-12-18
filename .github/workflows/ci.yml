@@ -67,7 +67,7 @@ jobs:
         run: pytest tests/ -v
 
   frontend:
-    name: Frontend lint and build
+    name: Frontend lint, test, and build
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v6
@@ -89,6 +89,14 @@ jobs:
       - name: Lint
         working-directory: frontend
         run: npm run lint
+
+      # Fix round 9, item 5: this job used to only lint + build, so a
+      # lint-clean, build-clean change could still break the suite (round
+      # 8's DocumentView lint fix, commit c32d21d, only caught the lint
+      # half locally) -- vitest run exits non-zero on any failing test.
+      - name: Test
+        working-directory: frontend
+        run: npx vitest run
 
       # Dummy -- only needs to be present and non-empty for vite.config.js's
       # Phase 7C production-build guard to pass; this build is never served.

@@ -3251,6 +3251,21 @@ def test_answer_key_check_catches_a_wrong_premise_in_the_stem():
     assert "execution time" in instructions  # the live re-test's own example
 
 
+# --- Fix round 9, item 3: a code answer must keep its exact quotes/
+# characters, and a numbered list must stay a real markdown list. ---
+def test_quiz_prompt_rules_ask_for_exact_code_and_real_markdown_lists():
+    rules = main.QUIZ_PROMPT_RULES.lower()
+    assert "fenced code block" in rules
+    assert "exactly" in rules
+    assert "1. " in main.QUIZ_PROMPT_RULES
+
+
+def test_answer_key_check_tells_corrections_to_keep_code_exact():
+    instructions = main.ANSWER_KEY_CHECK_INSTRUCTIONS.lower()
+    assert "keep that code exactly" in instructions
+    assert "never retype" in instructions
+
+
 # --- Fix round 8, item 11: a 5+ mark answer must actually be written out
 # in full, covering every marking-scheme point -- not just a one-liner. ---
 def test_answer_length_rule_scales_with_marks():
@@ -5598,6 +5613,55 @@ def test_create_paper_rejects_other_users_book(client, phase5b_headers, phase5b_
     assert res.status_code == 404
 
 
+def test_create_paper_warns_when_pattern_needs_more_questions_than_documents_can_support(
+    client, phase5b_headers
+):
+    """
+    Fix round 9, item 2: a live re-test found a 3-page/9-chunk document
+    could only actually supply 19 distinct questions for a 28-slot
+    paper. The teacher should see a capacity warning at creation time
+    (before any AI call), not discover empty slots ~10 minutes later.
+    """
+    headers = phase5b_headers
+    book_id = _upload_short_paper_doc(client, headers, "capacity_warning_small.txt")
+
+    db = TestSessionLocal()
+    try:
+        chunk_count = (
+            db.query(main.Page)
+            .filter(main.Page.book_id == book_id, main.Page.is_front_matter.is_(False))
+            .count()
+        )
+    finally:
+        db.close()
+    capacity = chunk_count * main.QUESTIONS_PER_CHUNK_CAPACITY_ESTIMATE
+    num_questions = capacity + 5
+
+    pattern = {
+        "key": "capacity_test", "name": "Capacity Test Pattern", "duration_minutes": 60, "paper_kind": "written",
+        "sections": [{
+            "key": "A", "title": "Section A", "instructions": "Answer all.",
+            "marks_each": 2, "num_questions": num_questions, "choice": "none",
+        }],
+    }
+    bloom_targets = {"remember": 100, "understand": 0, "apply": 0, "analyze": 0, "evaluate": 0, "create": 0}
+    data = _create_paper(
+        client, headers, [book_id], pattern=pattern, bloom_targets=bloom_targets, title="Capacity Warning Paper"
+    )
+
+    assert any("distinct questions" in w for w in data["warnings"])
+    assert any(str(capacity) in w and str(num_questions) in w for w in data["warnings"])
+
+
+def test_create_paper_no_capacity_warning_when_documents_have_plenty_of_content(client, phase5b_headers):
+    headers = phase5b_headers
+    book_id = _upload_paper_doc(client, headers, "capacity_warning_big.txt")
+
+    data = _create_paper(client, headers, [book_id], title="Plenty Of Content Paper")  # SMALL_PATTERN: 4 slots
+
+    assert not any("distinct questions" in w for w in data["warnings"])
+
+
 def test_create_paper_default_unit_weighting_is_equal_regardless_of_size(client, phase5b_headers):
     headers = phase5b_headers
     big_book = _upload_paper_doc(client, headers, "weights_equal_big.txt")
@@ -6578,6 +6642,131 @@ def test_generate_paper_merges_same_book_different_levels_into_one_call(client, 
     # appear in that single prompt.
     assert len(generation_calls) == 1
     assert "understand" in generation_calls[0].lower() and "apply" in generation_calls[0].lower()
+
+
+def test_generate_paper_merges_mixed_marks_maps_each_question_to_the_right_slot(
+    client, phase5b_headers, monkeypatch
+):
+    """
+    Fix round 9, item 1 (regression from round 8, item 13): a merged
+    batch spanning several (level, marks) pairs from the SAME book used
+    to match questions back to slots purely by position (source_index/
+    leftover-fill across the WHOLE batch), so a 5- or 10-mark question
+    could land in a 2-mark slot. Every slot here has a DIFFERENT marks
+    value (2, 5, 10) -- after generation, each slot's placed question
+    must carry that SAME marks/level, and its marking_scheme must sum
+    to it, even though all three were produced by one merged call.
+    """
+    import llm as llm_module
+
+    headers = phase5b_headers
+    book_id = _upload_paper_doc(client, headers)
+
+    pattern = {
+        "key": "mixed_marks_merge_test", "name": "Mixed Marks Merge Test", "duration_minutes": 30,
+        "paper_kind": "written",
+        "sections": [
+            {"key": "A", "title": "Section A", "instructions": "Answer all.",
+             "marks_each": 2, "num_questions": 1, "choice": "none"},
+            {"key": "B", "title": "Section B", "instructions": "Answer all.",
+             "marks_each": 5, "num_questions": 1, "choice": "none"},
+            {"key": "C", "title": "Section C", "instructions": "Answer all.",
+             "marks_each": 10, "num_questions": 1, "choice": "none"},
+        ],
+    }
+    bloom_targets = {"remember": 0, "understand": 0, "apply": 0, "analyze": 100, "evaluate": 0, "create": 0}
+    paper_data = _create_paper(
+        client, headers, [book_id], pattern=pattern, bloom_targets=bloom_targets, title="Mixed Marks Merge Paper"
+    )
+
+    # Force each section's one slot to a DIFFERENT level that's actually
+    # allowed at its own marks band (paper.py: low=1-2, mid=3-6, high=7+),
+    # all still in the SAME book -- so the merge groups them together.
+    db = TestSessionLocal()
+    try:
+        slots = (
+            db.query(main.PaperQuestion)
+            .filter(main.PaperQuestion.paper_id == paper_data["id"])
+            .order_by(main.PaperQuestion.position)
+            .all()
+        )
+        assert len(slots) == 3
+        slot_2, slot_5, slot_10 = slots
+        slot_2.bloom_level, slot_2.book_id = "understand", book_id
+        slot_5.bloom_level, slot_5.book_id = "apply", book_id
+        slot_10.bloom_level, slot_10.book_id = "analyze", book_id
+        db.commit()
+    finally:
+        db.close()
+
+    base_fake = _make_paper_llm_fake(monkeypatch)
+    generation_calls = []
+
+    def counting_fake(prompt, schema, system=None):
+        if schema is not main.CLASSIFIER_SCHEMA and schema is not main.QUALITY_CHECK_SCHEMA:
+            generation_calls.append(prompt)
+        return base_fake(prompt, schema, system=system)
+
+    monkeypatch.setattr(llm_module, "generate_json", counting_fake)
+    main.limiter.reset()
+    res = client.post(f"/papers/{paper_data['id']}/generate", headers=headers)
+    assert res.status_code == 202, res.text
+
+    # All three different (level, marks) pairs were still merged into one call.
+    assert len(generation_calls) == 1
+
+    detail = client.get(f"/papers/{paper_data['id']}", headers=headers).json()
+    assert all(s["question"] is not None for s in detail["slots"])
+
+    db = TestSessionLocal()
+    try:
+        for slot_data in detail["slots"]:
+            slot = db.query(main.PaperQuestion).filter(main.PaperQuestion.id == slot_data["id"]).first()
+            question = db.query(main.Question).filter(main.Question.id == slot.question_id).first()
+            assert question.bloom_level == slot.bloom_level
+            assert question.marks == slot.marks
+            scheme_total = sum(p["marks"] for p in json.loads(question.marking_scheme))
+            assert scheme_total == slot.marks
+    finally:
+        db.close()
+
+
+def test_take_question_matching_slot_skips_a_scheme_mismatch_and_falls_back(monkeypatch):
+    from types import SimpleNamespace
+
+    slot = SimpleNamespace(bloom_level="apply", marks=5)
+    # Right level/marks, but a self-inconsistent marking_scheme (sums to
+    # 2, not the 5 it claims) -- must be skipped, not saved into the slot.
+    mismatched = {
+        "bloom_level": "apply", "marks": 5,
+        "marking_scheme": [{"point": "x", "marks": 2}],
+    }
+    good = {
+        "bloom_level": "apply", "marks": 5,
+        "marking_scheme": [{"point": "x", "marks": 5}],
+    }
+    leftovers = [good]
+    drop_log = []
+
+    result = main._take_question_matching_slot(mismatched, leftovers, slot, drop_log)
+
+    assert result is good
+    assert leftovers == []
+    assert any("skipped" in reason for reason in drop_log)
+
+
+def test_take_question_matching_slot_returns_none_when_nothing_matches():
+    from types import SimpleNamespace
+
+    slot = SimpleNamespace(bloom_level="apply", marks=5)
+    wrong_level = {
+        "bloom_level": "analyze", "marks": 5,
+        "marking_scheme": [{"point": "x", "marks": 5}],
+    }
+
+    result = main._take_question_matching_slot(wrong_level, [], slot, [])
+
+    assert result is None
 
 
 # --- Fix round 6, item 9: a section's own unit_hint pins its slots to

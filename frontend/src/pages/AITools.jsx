@@ -1160,7 +1160,19 @@ export default function AITools() {
                                   <div className="p-4 rounded-2xl bg-slate-50 dark:bg-slate-800/40 text-[11px] leading-relaxed border border-slate-100 dark:border-slate-800 space-y-2.5">
                                     <div>
                                       <span className="font-bold text-slate-800 dark:text-slate-200">📋 Reference Solution:</span>
-                                      <p className="text-slate-600 dark:text-slate-400 mt-1 italic font-medium font-mono">"{q.correctAnswer}"</p>
+                                      {/* Fix round 9, item 3: was a plain
+                                          <p> wrapped in literal quote
+                                          characters -- a code answer's own
+                                          quotes/operators got visually
+                                          mangled by that, and a numbered
+                                          list collapsed onto one line.
+                                          MarkdownRenderer keeps code exact
+                                          in a real code block and lists as
+                                          actual lists. */}
+                                      <MarkdownRenderer
+                                        content={q.correctAnswer}
+                                        className="text-slate-600 dark:text-slate-400 mt-1 [&>p]:italic [&>p]:font-medium"
+                                      />
                                     </div>
                                     <div className="pt-2 border-t border-slate-200/50 dark:border-slate-800/50">
                                       <span className="font-bold text-slate-800 dark:text-slate-200">🔍 Explanation:</span>

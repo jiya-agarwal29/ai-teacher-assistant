@@ -15,6 +15,7 @@ import { api } from '../services/api';
 import useBloomLevels from '../hooks/useBloomLevels';
 import { getBloomColor } from '../utils/bloomColors';
 import BloomBadge from '../components/BloomBadge';
+import MarkdownRenderer from '../components/MarkdownRenderer';
 import { pageRefLabel } from '../utils/documentLabels';
 
 const PAGE_SIZE = 50;
@@ -198,8 +199,19 @@ function QuestionRow({ item, bloomLevels, onUpdated, onDeleted }) {
                 ))}
               </div>
             )}
-            <p className="text-slate-700 dark:text-slate-300"><span className="font-bold">Answer:</span> {item.correct_answer}</p>
-            <p className="text-slate-500 dark:text-slate-400"><span className="font-bold text-slate-600 dark:text-slate-300">Explanation:</span> {item.explanation}</p>
+            {/* Fix round 9, item 3: render through the markdown renderer
+                (not a plain <p>) so code in an answer keeps its exact
+                quotes/characters in a real code block, and a numbered
+                list stays a numbered list instead of collapsing onto
+                one line. */}
+            <div className="text-slate-700 dark:text-slate-300">
+              <span className="font-bold">Answer:</span>
+              <MarkdownRenderer content={item.correct_answer} className="[&>p]:inline [&>p]:ml-1" />
+            </div>
+            <div className="text-slate-500 dark:text-slate-400">
+              <span className="font-bold text-slate-600 dark:text-slate-300">Explanation:</span>
+              <MarkdownRenderer content={item.explanation} className="[&>p]:inline [&>p]:ml-1" />
+            </div>
           </div>
 
           {regenerateError && (
